@@ -2,17 +2,17 @@
 
 > **English:** This tool fixes broken Roblox images (avatars, thumbnails, marketplace) in Russia.
 > The ISP spoils plain DNS answers for `*.rbxcdn.com`, so a tiny local service on `127.0.0.1:53`
-> resolves everything over **DNS-over-HTTPS** (Cloudflare, fallback Google), bypassing the ISP.
-> Install once, forget it — works in the background like zapret.
+> resolves **only those CDN names** over **DNS-over-HTTPS** (Cloudflare, fallback Google).
+> Normal DNS for games, Discord, browsers stays on your usual servers — no extra ping.
 
 **Проблема:** провайдер перехватывает и «портит» обычный DNS-ответ для доменов `*.rbxcdn.com`
 (серверов, с которых Roblox грузит все картинки: аватарки, миниатюры игр, маркетплейс).
 `tr.rbxcdn.com` не резолвится → картинки не грузятся. Запрет (zapret) не помогает, потому что
 проблема не в DPI, а в подмене DNS.
 
-**Решение:** этот инструмент ставит маленький локальный DNS-сервис на `127.0.0.1:53`,
-который резолвит все домены через **DNS-over-HTTPS** (`cloudflare-dns.com`, запасной `dns.google`) —
-в обход подмены провайдера. Работает в фоне, как zapret: запустил один раз — забыл.
+**Решение:** этот инструмент ставит маленький локальный DNS-сервис на `127.0.0.1:53` и
+через **NRPT** (Name Resolution Policy Table) Windows направляет на него **только** `*.rbxcdn.com`.
+Остальной интернет идёт через ваши обычные DNS — **без лишнего пинга** и без поломки других игр.
 
 Никаких правок в файл `hosts` и никаких скачиваний — всё компилируется локально.
 
@@ -53,41 +53,78 @@ dnsonlien/
 2. Дождитесь сообщения `FIX APPLIED SUCCESSFULLY`.
 3. Закройте и заново запустите Roblox — картинки должны появиться.
 
+### Важно
+
+- Если включён **Cloudflare WARP** — лучше отключить на время: он часто конфликтует с локальным DNS.
+- Для других игр **ничего выключать не нужно**: системный DNS не перехватывается целиком.
+
 ## Что происходит при установке
 
 - компилируется `bin\dnsonlien-dns.exe` из `src\dnsonlien-dns.cs`;
-- ставится служба Windows `dnsonlien-dns` с автозапуском (переживает перезагрузку);
-- системный DNS активного адаптера переключается на `127.0.0.1` (и `::1`);
-- прежние DNS-настройки сохраняются в `backup\dns-backup.json`;
-- делается самопроверка: резолв `tr.rbxcdn.com` + загрузка тестовой картинки.
+- ставится служба Windows `dnsonlien-dns` с автозапуском;
+- добавляется **NRPT-правило**: только `*.rbxcdn.com` → `127.0.0.1`
+  (ваши DNS на адаптере **не меняются**);
+- прежние DNS-настройки сохраняются в `backup\dns-backup.json` (на случай legacy-режима);
+- самопроверка: резолв `tr.rbxcdn.com` + загрузка тестовой картинки.
+
+### Режим Full (не по умолчанию)
+
+Если NRPT по какой-то причине не подходит, можно поставить legacy-режим
+(весь DNS системы через прокси, но **не-Roblox** уходит быстрым UDP на ваш upstream):
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\install-fix.ps1 -Mode Full
+```
+
+Обычным пользователям **Mode Full не нужен**.
 
 ## Проверка
 
-Запустите **`check.bat`** — покажет статус службы, текущие DNS-серверы,
-резолвится ли `tr.rbxcdn.com`, и скачивается ли тестовая картинка.
+Запустите **`check.bat`** — покажет:
+
+- режим (NRPT / Full);
+- статус службы и кто слушает порт 53;
+- резолв `tr.rbxcdn.com` и задержку обычного домена;
+- скачивается ли тестовая картинка;
+- конфликт с WARP / VPN.
 
 ## Удаление (полный откат)
 
-Запустите **`uninstall.bat`** — служба удалится, DNS восстановится из бэкапа
-(или сбросится на DHCP). Всё вернётся к исходному состоянию.
+Запустите **`uninstall.bat`** — служба удалится, NRPT-правила снимутся,
+DNS восстановится из бэкапа (если был Full) или останется как был (Nrpt).
+Всё вернётся к исходному состоянию.
 
 ## Если снова перестало грузиться
 
-Иногда CloudFront меняет свои IP. Просто запустите `install.bat` ещё раз —
-он сам возьмёт актуальные адреса и обновит службу.
+1. Запустите `check.bat` и посмотрите, жив ли proxy и NRPT.
+2. Отключите Cloudflare WARP, если он включён.
+3. Запустите `install.bat` ещё раз — пересоберёт службу и обновит override-пул IP.
 
 ## Как это работает изнутри
 
 ```
-Roblox / Windows ──DNS-запрос──▶ 127.0.0.1:53 (dnsonlien-dns.exe)
-                                      │  HTTPS POST (application/dns-message)
-                                      ▼
-                          cloudflare-dns.com  (запасной: dns.google)
-                                      │
-                                      ▼
-                        честный ответ (IP картинок Roblox)
+Обычные домены (игры, Discord, сайты)
+    ──DNS──▶  ваш DNS (8.8.8.8 / DHCP / …)     ← без задержки
+
+*.rbxcdn.com
+    ──NRPT──▶ 127.0.0.1:53 (dnsonlien-dns.exe)
+                    │  HTTPS POST (application/dns-message)
+                    ▼
+          cloudflare-dns.com  (запасной: dns.google)
+                    │
+                    ▼  или встроенный override CloudFront IP
+          честный ответ (IP картинок Roblox)
 ```
 
-## Для многих
+Прокси:
 
-если вы пошли в другую игру то советую выключить по тому что в другой игре у вас не будит грузить интернет ну или не запустится
+- для `*.rbxcdn.com` — DoH + кэш + запасной override IP;
+- для всего остального (если кто-то всё же спросил у 127.0.0.1) — быстрый UDP на upstream,
+  **не** через DoH.
+
+## Совместимость
+
+- Windows 10 / 11 (нужен .NET Framework 4.x — обычно уже стоит).
+- Права администратора для install / uninstall / check.
+- Может конфликтовать с программами, которые сами занимают порт 53 или перехватывают DNS
+  (WARP, некоторые «ускорители», другой локальный DNS).

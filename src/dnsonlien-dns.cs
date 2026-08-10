@@ -15,6 +15,7 @@ namespace DnsonlienDns
     public class Program
     {
         internal static string LogDir = AppDomain.CurrentDomain.BaseDirectory;
+        internal static string[] Upstreams = new[] { "8.8.8.8", "1.1.1.1" };
 
         public static void Main(string[] args)
         {
@@ -23,6 +24,18 @@ namespace DnsonlienDns
             {
                 if (args[i] == "--run" || args[i] == "--service") asService = true;
                 else if (args[i] == "--logdir" && i + 1 < args.Length) LogDir = args[++i];
+                else if (args[i] == "--upstream" && i + 1 < args.Length)
+                {
+                    string[] parts = args[++i].Split(new[] { ',', ';' }, StringSplitOptions.RemoveEmptyEntries);
+                    var list = new List<string>();
+                    foreach (string p in parts)
+                    {
+                        string s = p.Trim();
+                        if (s.Length > 0 && s != "127.0.0.1" && s != "::1" && s != "0.0.0.0")
+                            list.Add(s);
+                    }
+                    if (list.Count > 0) Upstreams = list.ToArray();
+                }
             }
             if (LogDir != null && !Directory.Exists(LogDir))
             {
@@ -34,7 +47,6 @@ namespace DnsonlienDns
                 ServiceBase.Run(new DnsService());
                 return;
             }
-            // foreground mode (used by the installer for a quick pre-test)
             Proxy.Start();
             Console.WriteLine("dnsonlien-dns running in foreground on 127.0.0.1:53");
             Thread.Sleep(Timeout.Infinite);
@@ -75,24 +87,31 @@ namespace DnsonlienDns
     static class Proxy
     {
         const int LISTEN_PORT = 53;
+        const int CACHE_MAX = 2048;
+        const int NEGATIVE_TTL_SEC = 10;
+
         static readonly string[] DOH_HOSTS = { "cloudflare-dns.com", "dns.google" };
         static readonly string[] BOOTSTRAP_DNS = { "8.8.8.8", "1.1.1.1" };
-        static readonly Dictionary<string, string[]> FALLBACK_IPS = new Dictionary<string, string[]>
+        static readonly Dictionary<string, string[]> FALLBACK_IPS = new Dictionary<string, string[]>(StringComparer.OrdinalIgnoreCase)
         {
-            { "cloudflare-dns.com", new[] { "104.16.248.249", "104.16.249.249" } },
+            { "cloudflare-dns.com", new[] { "104.16.248.249", "104.16.249.249", "1.1.1.1" } },
             { "dns.google", new[] { "8.8.8.8", "8.8.4.4" } }
         };
 
-        static readonly DohClient Doh = new DohClient(DOH_HOSTS, BOOTSTRAP_DNS, FALLBACK_IPS);
-        static readonly Dictionary<string, string[]> OVERRIDE_A = new Dictionary<string, string[]>
+        // Seed CloudFront-ish IPs; refreshed when DoH successfully resolves tr.rbxcdn.com
+        static string[] OverridePool = new[]
         {
-            { "tr.rbxcdn.com", new[] { "13.249.8.61", "13.249.8.58", "13.249.8.90", "23.215.2.9", "23.215.2.27" } },
-            { "trns1.rbxcdn.com", new[] { "13.249.8.61", "13.249.8.58", "13.249.8.90", "23.215.2.9", "23.215.2.27" } }
+            "13.249.8.61", "13.249.8.58", "13.249.8.90",
+            "23.215.2.9", "23.215.2.27"
         };
+        static readonly object OverrideLock = new object();
+
+        static readonly DohClient Doh = new DohClient(DOH_HOSTS, BOOTSTRAP_DNS, FALLBACK_IPS);
         static readonly ConcurrentDictionary<string, CacheEntry> Cache = new ConcurrentDictionary<string, CacheEntry>();
         static readonly object UdpLock = new object();
         static readonly List<object> Listeners = new List<object>();
         static volatile bool StopFlag;
+        static int CacheEvictCounter;
 
         public static void Start()
         {
@@ -100,7 +119,7 @@ namespace DnsonlienDns
             Doh.WarmUp();
             StartListener(IPAddress.Loopback);
             StartListener(IPAddress.IPv6Loopback);
-            Program.Log("listeners up (IPv4 + IPv6 loopback)");
+            Program.Log("listeners up; upstream=" + string.Join(",", Program.Upstreams));
         }
 
         public static void Stop()
@@ -115,6 +134,7 @@ namespace DnsonlienDns
                 }
                 Listeners.Clear();
             }
+            Doh.CloseAll();
             Program.Log("stopped");
         }
 
@@ -159,7 +179,7 @@ namespace DnsonlienDns
                 }
                 catch (SocketException)
                 {
-                    if (!StopFlag) Thread.Sleep(100);
+                    if (!StopFlag) Thread.Sleep(50);
                 }
             }
         }
@@ -180,7 +200,7 @@ namespace DnsonlienDns
                 }
                 catch (SocketException)
                 {
-                    if (!StopFlag) Thread.Sleep(100);
+                    if (!StopFlag) Thread.Sleep(50);
                 }
             }
         }
@@ -189,7 +209,7 @@ namespace DnsonlienDns
         {
             try
             {
-                c.ReceiveTimeout = 10000;
+                c.ReceiveTimeout = 5000;
                 var ns = c.GetStream();
                 byte[] lenBuf = new byte[2];
                 if (!ReadFully(ns, lenBuf, 0, 2)) return;
@@ -209,8 +229,17 @@ namespace DnsonlienDns
             finally { try { c.Close(); } catch { } }
         }
 
+        static bool IsRobloxCdn(string name)
+        {
+            if (string.IsNullOrEmpty(name)) return false;
+            name = name.ToLowerInvariant();
+            return name == "rbxcdn.com" || name.EndsWith(".rbxcdn.com");
+        }
+
         static byte[] Resolve(byte[] query)
         {
+            if (query == null || query.Length < 12) return null;
+
             byte[] key = (byte[])query.Clone();
             key[0] = 0; key[1] = 0;
             string k = Convert.ToBase64String(key);
@@ -218,38 +247,124 @@ namespace DnsonlienDns
             CacheEntry ce;
             if (Cache.TryGetValue(k, out ce) && DateTime.UtcNow < ce.Expires)
             {
+                if (ce.Response == null) return null; // negative cache
                 byte[] hit = (byte[])ce.Response.Clone();
                 hit[0] = query[0]; hit[1] = query[1];
                 return hit;
             }
 
-            byte[] resp = Doh.Query(query);
-            if (!DnsParse.HasARecord(resp) && DnsParse.IsA(query))
+            string qn = DnsParse.GetQuestionName(query);
+            bool roblox = IsRobloxCdn(qn);
+            byte[] resp = null;
+            bool usedOverride = false;
+
+            if (roblox)
             {
-                string qn = DnsParse.GetQuestionName(query);
-                string[] oi;
-                if (qn != null && OVERRIDE_A.TryGetValue(qn.ToLowerInvariant(), out oi) && oi.Length > 0)
+                // Prefer DoH; on failure use CloudFront override for A queries
+                resp = Doh.Query(query);
+                if (resp != null && DnsParse.HasARecord(resp))
                 {
-                    byte[] synth = DnsParse.BuildAOverride(query, oi);
-                    if (synth != null)
+                    TryRefreshOverridePool(resp, qn);
+                }
+                else if (DnsParse.IsA(query))
+                {
+                    string[] pool;
+                    lock (OverrideLock) { pool = OverridePool; }
+                    if (pool != null && pool.Length > 0)
                     {
-                        resp = synth;
-                        Program.Log("Override A for " + qn);
+                        byte[] synth = DnsParse.BuildAOverride(query, pool);
+                        if (synth != null)
+                        {
+                            resp = synth;
+                            usedOverride = true;
+                            Program.Log("override A " + qn);
+                        }
                     }
                 }
             }
-            if (resp == null || resp.Length < 12) return null;
+            else
+            {
+                // Fast path: plain UDP to upstream — does not touch DoH
+                resp = DnsParse.ForwardUdp(query, Program.Upstreams, 1200);
+            }
+
+            if (resp == null || resp.Length < 12)
+            {
+                // Short negative cache only for roblox A (avoid hammering DoH)
+                if (roblox && DnsParse.IsA(query))
+                {
+                    Cache[k] = new CacheEntry { Response = null, Expires = DateTime.UtcNow.AddSeconds(NEGATIVE_TTL_SEC) };
+                    MaybeEvict();
+                }
+                return null;
+            }
 
             int ttl = DnsParse.GetMinTtl(resp);
             if (ttl < 5) ttl = 5;
             if (ttl > 300) ttl = 300;
+            // Override answers: cache longer so Roblox stays smooth when DoH is down
+            if (usedOverride && ttl < 120) ttl = 120;
 
             byte[] cached = (byte[])resp.Clone();
             cached[0] = 0; cached[1] = 0;
             Cache[k] = new CacheEntry { Response = cached, Expires = DateTime.UtcNow.AddSeconds(ttl) };
+            MaybeEvict();
 
             resp[0] = query[0]; resp[1] = query[1];
             return resp;
+        }
+
+        static void TryRefreshOverridePool(byte[] resp, string qn)
+        {
+            try
+            {
+                if (qn == null) return;
+                string low = qn.ToLowerInvariant();
+                // Refresh pool from any successful rbxcdn A answer
+                if (!low.EndsWith(".rbxcdn.com") && low != "rbxcdn.com") return;
+                var ips = DnsParse.ExtractARecords(resp);
+                if (ips == null || ips.Count == 0) return;
+                lock (OverrideLock)
+                {
+                    var merged = new List<string>();
+                    foreach (string ip in ips)
+                        if (!merged.Contains(ip)) merged.Add(ip);
+                    foreach (string ip in OverridePool)
+                        if (!merged.Contains(ip) && merged.Count < 12) merged.Add(ip);
+                    OverridePool = merged.ToArray();
+                }
+            }
+            catch { }
+        }
+
+        static void MaybeEvict()
+        {
+            if (Interlocked.Increment(ref CacheEvictCounter) % 64 != 0) return;
+            if (Cache.Count <= CACHE_MAX) return;
+            try
+            {
+                var now = DateTime.UtcNow;
+                foreach (var kv in Cache)
+                {
+                    if (kv.Value.Expires < now)
+                    {
+                        CacheEntry removed;
+                        Cache.TryRemove(kv.Key, out removed);
+                    }
+                }
+                // If still too large, drop arbitrary expired-or-oldest-ish entries
+                if (Cache.Count > CACHE_MAX)
+                {
+                    int drop = Cache.Count - CACHE_MAX / 2;
+                    foreach (var kv in Cache)
+                    {
+                        if (drop-- <= 0) break;
+                        CacheEntry removed;
+                        Cache.TryRemove(kv.Key, out removed);
+                    }
+                }
+            }
+            catch { }
         }
 
         static bool ReadFully(Stream s, byte[] buf, int off, int count)
@@ -273,21 +388,28 @@ namespace DnsonlienDns
 
     class DohClient
     {
+        const int CONNECT_TIMEOUT_MS = 2000;
+        const int IO_TIMEOUT_MS = 2500;
+
         readonly string[] _hosts;
         readonly string[] _bootstrap;
         readonly Dictionary<string, string[]> _fallback;
-        readonly Dictionary<string, string> _ipCache = new Dictionary<string, string>();
-        readonly object _lock = new object();
+        readonly ConcurrentDictionary<string, string> _ipCache = new ConcurrentDictionary<string, string>(StringComparer.OrdinalIgnoreCase);
 
-        TcpClient _tcp;
-        SslStream _ssl;
-        string _host;
+        // One connection slot per host — queries to different hosts can run in parallel
+        readonly Dictionary<string, HostConn> _conns = new Dictionary<string, HostConn>(StringComparer.OrdinalIgnoreCase);
+        readonly object _mapLock = new object();
+
+        // Shared last successful body (for diagnostics only)
+        public byte[] LastOkBody;
 
         public DohClient(string[] hosts, string[] bootstrap, Dictionary<string, string[]> fallback)
         {
             _hosts = hosts;
             _bootstrap = bootstrap;
             _fallback = fallback;
+            foreach (string h in hosts)
+                _conns[h] = new HostConn();
         }
 
         public void WarmUp()
@@ -295,11 +417,19 @@ namespace DnsonlienDns
             foreach (string h in _hosts) GetIp(h);
         }
 
+        public void CloseAll()
+        {
+            lock (_mapLock)
+            {
+                foreach (var kv in _conns) kv.Value.Close();
+            }
+        }
+
         string GetIp(string host)
         {
             string cached;
             if (_ipCache.TryGetValue(host, out cached)) return cached;
-            string ip = DnsParse.ResolveHostUdp(host, _bootstrap);
+            string ip = DnsParse.ResolveHostUdp(host, _bootstrap, 1200);
             if (ip == null)
             {
                 string[] fb;
@@ -311,75 +441,126 @@ namespace DnsonlienDns
 
         public byte[] Query(byte[] query)
         {
-            for (int round = 0; round < 2; round++)
+            // Single pass, each host quickly; no multi-round multi-second pile-up
+            foreach (string host in _hosts)
             {
-                foreach (string host in _hosts)
+                try
                 {
-                    try
+                    byte[] r = QueryHost(host, query);
+                    if (r != null && r.Length >= 12)
                     {
-                        byte[] r = QueryHost(host, query);
-                        if (r != null && r.Length >= 12) return r;
+                        LastOkBody = r;
+                        return r;
                     }
-                    catch (Exception ex) { Program.Log("DoH " + host + ": " + ex.Message); }
                 }
-                if (round == 0)
+                catch (Exception ex)
                 {
-                    foreach (string h in _hosts) _ipCache.Remove(h);
-                    WarmUp();
+                    Program.Log("DoH " + host + ": " + ShortEx(ex));
                 }
             }
+            // One refresh of bootstrap IPs then single retry of first host only
+            foreach (string h in _hosts) { string ignored; _ipCache.TryRemove(h, out ignored); }
+            WarmUp();
+            try
+            {
+                byte[] r = QueryHost(_hosts[0], query);
+                if (r != null && r.Length >= 12)
+                {
+                    LastOkBody = r;
+                    return r;
+                }
+            }
+            catch (Exception ex) { Program.Log("DoH retry " + _hosts[0] + ": " + ShortEx(ex)); }
             return null;
+        }
+
+        static string ShortEx(Exception ex)
+        {
+            string m = ex.Message ?? "";
+            if (m.Length > 160) m = m.Substring(0, 160);
+            return m.Replace("\r", " ").Replace("\n", " ");
         }
 
         byte[] QueryHost(string host, byte[] query)
         {
-            lock (_lock)
+            HostConn hc;
+            lock (_mapLock) { hc = _conns[host]; }
+
+            lock (hc.Gate)
             {
-                if (_tcp == null || !_tcp.Connected || host != _host)
+                if (hc.Tcp == null || !hc.Tcp.Connected || hc.Host != host)
                 {
-                    CloseConn();
-                    CreateConn(host);
+                    hc.Close();
+                    CreateConn(hc, host);
                 }
                 byte[] request = BuildRequest(host, query);
                 try
                 {
-                    _ssl.Write(request, 0, request.Length);
-                    _ssl.Flush();
-                    byte[] body = ReadResponse(_ssl);
+                    hc.Ssl.Write(request, 0, request.Length);
+                    hc.Ssl.Flush();
+                    byte[] body = ReadResponse(hc.Ssl);
                     if (body == null)
                     {
-                        CloseConn();
+                        hc.Close();
                         return null;
                     }
                     return body;
                 }
                 catch
                 {
-                    CloseConn();
+                    hc.Close();
                     throw;
                 }
             }
         }
 
-        void CreateConn(string host)
+        void CreateConn(HostConn hc, string host)
         {
             string ip = GetIp(host);
             if (ip == null) throw new IOException("no IP for " + host);
-            _tcp = new TcpClient();
-            _tcp.Connect(ip, 443);
-            _tcp.NoDelay = true;
-            _ssl = new SslStream(_tcp.GetStream(), false);
-            _ssl.ReadTimeout = 10000;
-            _ssl.WriteTimeout = 10000;
-            _ssl.AuthenticateAsClient(host, null, SslProtocols.Tls12, false);
-            _host = host;
-        }
 
-        void CloseConn()
-        {
-            try { if (_ssl != null) _ssl.Close(); } catch { }
-            try { if (_tcp != null) _tcp.Close(); } catch { }
-            _ssl = null; _tcp = null; _host = null;
+            var tcp = new TcpClient();
+            try
+            {
+                IAsyncResult ar = tcp.BeginConnect(ip, 443, null, null);
+                if (!ar.AsyncWaitHandle.WaitOne(CONNECT_TIMEOUT_MS) || !ar.IsCompleted)
+                {
+                    try { tcp.Close(); } catch { }
+                    throw new IOException("connect timeout " + ip + ":443");
+                }
+                tcp.EndConnect(ar);
+            }
+            catch
+            {
+                try { tcp.Close(); } catch { }
+                // try next fallback IP once
+                string[] fb;
+                if (_fallback.TryGetValue(host, out fb) && fb.Length > 1)
+                {
+                    string alt = fb[1];
+                    tcp = new TcpClient();
+                    IAsyncResult ar2 = tcp.BeginConnect(alt, 443, null, null);
+                    if (!ar2.AsyncWaitHandle.WaitOne(CONNECT_TIMEOUT_MS) || !ar2.IsCompleted)
+                    {
+                        try { tcp.Close(); } catch { }
+                        throw new IOException("connect timeout " + alt + ":443");
+                    }
+                    tcp.EndConnect(ar2);
+                    _ipCache[host] = alt;
+                }
+                else throw;
+            }
+
+            tcp.NoDelay = true;
+            tcp.ReceiveTimeout = IO_TIMEOUT_MS;
+            tcp.SendTimeout = IO_TIMEOUT_MS;
+            var ssl = new SslStream(tcp.GetStream(), false);
+            ssl.ReadTimeout = IO_TIMEOUT_MS;
+            ssl.WriteTimeout = IO_TIMEOUT_MS;
+            ssl.AuthenticateAsClient(host, null, SslProtocols.Tls12, false);
+            hc.Tcp = tcp;
+            hc.Ssl = ssl;
+            hc.Host = host;
         }
 
         static byte[] BuildRequest(string host, byte[] query)
@@ -390,7 +571,7 @@ namespace DnsonlienDns
             sb.Append("Content-Type: application/dns-message\r\n");
             sb.Append("Accept: application/dns-message\r\n");
             sb.Append("Accept-Encoding: identity\r\n");
-            sb.Append("User-Agent: dnsonlien-dns/1.0\r\n");
+            sb.Append("User-Agent: dnsonlien-dns/1.1\r\n");
             sb.Append("Content-Length: ").Append(query.Length).Append("\r\n");
             sb.Append("Connection: keep-alive\r\n");
             sb.Append("\r\n");
@@ -428,16 +609,28 @@ namespace DnsonlienDns
             }
             else if (contentLength >= 0)
             {
+                if (contentLength > 65535) return null;
                 body = new byte[contentLength];
                 if (!ReadFully(s, body, 0, body.Length)) return null;
             }
             else
             {
                 var ms = new MemoryStream();
-                byte[] buf = new byte[8192];
+                byte[] buf = new byte[4096];
                 int n;
-                while ((n = s.Read(buf, 0, buf.Length)) > 0) ms.Write(buf, 0, n);
+                // without content-length, do a single short read window
+                s.ReadTimeout = IO_TIMEOUT_MS;
+                try
+                {
+                    while ((n = s.Read(buf, 0, buf.Length)) > 0)
+                    {
+                        ms.Write(buf, 0, n);
+                        if (ms.Length > 65535) break;
+                    }
+                }
+                catch (IOException) { /* timeout after partial is ok if we got something */ }
                 body = ms.ToArray();
+                if (body.Length == 0) return null;
             }
             return body;
         }
@@ -457,7 +650,7 @@ namespace DnsonlienDns
                 }
                 sb.Append((char)b);
                 prev = b;
-                if (sb.Length > 32768) return null;
+                if (sb.Length > 8192) return null;
             }
         }
 
@@ -477,6 +670,7 @@ namespace DnsonlienDns
                     while (true) { string t = ReadLine(s); if (t == null || t.Length == 0) break; }
                     break;
                 }
+                if (size < 0 || size > 65535) return null;
                 byte[] chunk = new byte[size];
                 if (!ReadFully(s, chunk, 0, size)) return null;
                 ms.Write(chunk, 0, chunk.Length);
@@ -496,30 +690,59 @@ namespace DnsonlienDns
             }
             return true;
         }
+
+        class HostConn
+        {
+            public readonly object Gate = new object();
+            public TcpClient Tcp;
+            public SslStream Ssl;
+            public string Host;
+
+            public void Close()
+            {
+                try { if (Ssl != null) Ssl.Close(); } catch { }
+                try { if (Tcp != null) Tcp.Close(); } catch { }
+                Ssl = null; Tcp = null; Host = null;
+            }
+        }
     }
 
     static class DnsParse
     {
-        public static string ResolveHostUdp(string host, string[] servers)
+        public static byte[] ForwardUdp(byte[] query, string[] servers, int timeoutMs)
         {
-            byte[] query = BuildQuery(host);
+            if (query == null || servers == null) return null;
             foreach (string server in servers)
             {
                 try
                 {
-                    var udp = new UdpClient();
-                    udp.Client.ReceiveTimeout = 1500;
-                    udp.Connect(IPAddress.Parse(server), 53);
-                    udp.Send(query, query.Length);
-                    var remote = new IPEndPoint(IPAddress.Any, 0);
-                    byte[] resp = udp.Receive(ref remote);
-                    udp.Close();
-                    string ip = FirstARecord(resp);
-                    if (ip != null) return ip;
+                    using (var udp = new UdpClient())
+                    {
+                        udp.Client.ReceiveTimeout = timeoutMs;
+                        udp.Client.SendTimeout = timeoutMs;
+                        udp.Connect(IPAddress.Parse(server), 53);
+                        udp.Send(query, query.Length);
+                        var remote = new IPEndPoint(IPAddress.Any, 0);
+                        byte[] resp = udp.Receive(ref remote);
+                        if (resp != null && resp.Length >= 12) return resp;
+                    }
                 }
                 catch { }
             }
             return null;
+        }
+
+        public static string ResolveHostUdp(string host, string[] servers, int timeoutMs)
+        {
+            byte[] query = BuildQuery(host);
+            byte[] resp = ForwardUdp(query, servers, timeoutMs);
+            return FirstARecord(resp);
+        }
+
+        // Back-compat helper used by older call sites
+        public static string ResolveHostUdp(string host, string[] servers)
+        {
+            return ResolveHostUdp(host, servers, 1500);
         }
 
         static byte[] BuildQuery(string host)
@@ -542,10 +765,17 @@ namespace DnsonlienDns
 
         static string FirstARecord(byte[] resp)
         {
-            if (resp == null || resp.Length < 12) return null;
+            var list = ExtractARecords(resp);
+            return list != null && list.Count > 0 ? list[0] : null;
+        }
+
+        public static List<string> ExtractARecords(byte[] resp)
+        {
+            var result = new List<string>();
+            if (resp == null || resp.Length < 12) return result;
             int qd = (resp[4] << 8) | resp[5];
             int an = (resp[6] << 8) | resp[7];
-            if (an == 0) return null;
+            if (an == 0) return result;
             int pos = 12;
             for (int i = 0; i < qd; i++)
             {
@@ -555,18 +785,18 @@ namespace DnsonlienDns
             for (int i = 0; i < an; i++)
             {
                 pos = SkipName(resp, pos);
-                if (pos + 10 > resp.Length) return null;
+                if (pos + 10 > resp.Length) break;
                 int type = (resp[pos] << 8) | resp[pos + 1];
                 int cls = (resp[pos + 2] << 8) | resp[pos + 3];
                 int rdlen = (resp[pos + 8] << 8) | resp[pos + 9];
                 pos += 10;
                 if (type == 1 && cls == 1 && rdlen == 4 && pos + 4 <= resp.Length)
                 {
-                    return string.Join(".", resp[pos], resp[pos + 1], resp[pos + 2], resp[pos + 3]);
+                    result.Add(resp[pos] + "." + resp[pos + 1] + "." + resp[pos + 2] + "." + resp[pos + 3]);
                 }
                 pos += rdlen;
             }
-            return null;
+            return result;
         }
 
         public static int GetMinTtl(byte[] resp)
@@ -587,7 +817,7 @@ namespace DnsonlienDns
                     int ttl = (resp[pos + 4] << 24) | (resp[pos + 5] << 16) | (resp[pos + 6] << 8) | resp[pos + 7];
                     int rdlen = (resp[pos + 8] << 8) | resp[pos + 9];
                     pos += 10;
-                    if (ttl < min) min = ttl;
+                    if (ttl > 0 && ttl < min) min = ttl;
                     pos += rdlen;
                 }
                 return min == int.MaxValue ? 60 : min;
@@ -649,22 +879,8 @@ namespace DnsonlienDns
         public static bool HasARecord(byte[] resp)
         {
             if (resp == null || resp.Length < 12) return false;
-            int qd = (resp[4] << 8) | resp[5];
-            int an = (resp[6] << 8) | resp[7];
-            if (an == 0) return false;
-            int pos = 12;
-            for (int i = 0; i < qd; i++) { pos = SkipName(resp, pos); pos += 4; }
-            for (int i = 0; i < an; i++)
-            {
-                pos = SkipName(resp, pos);
-                if (pos + 10 > resp.Length) return false;
-                int type = (resp[pos] << 8) | resp[pos + 1];
-                int rdlen = (resp[pos + 8] << 8) | resp[pos + 9];
-                pos += 10;
-                if (type == 1 && rdlen == 4 && pos + 4 <= resp.Length) return true;
-                pos += rdlen;
-            }
-            return false;
+            var list = ExtractARecords(resp);
+            return list != null && list.Count > 0;
         }
 
         public static byte[] BuildAOverride(byte[] q, string[] ips)
@@ -694,6 +910,8 @@ namespace DnsonlienDns
                     if (ok) valid.Add(bin);
                 }
                 if (valid.Count == 0) return null;
+                // Cap answers to keep UDP small
+                if (valid.Count > 8) valid = valid.GetRange(0, 8);
 
                 int arcCount = (q[10] << 8) | q[11];
                 int addStart = qtypePos + 4;
@@ -709,7 +927,7 @@ namespace DnsonlienDns
                 ms.WriteByte(q[qtypePos]); ms.WriteByte(q[qtypePos + 1]);
                 ms.WriteByte(q[qtypePos + 2]); ms.WriteByte(q[qtypePos + 3]);
                 byte[] owner = { 0xC0, 0x0C };
-                byte[] ttl = { 0, 0, 0, 60 };
+                byte[] ttl = { 0, 0, 0, 120 };
                 foreach (byte[] bin in valid)
                 {
                     ms.Write(owner, 0, 2);

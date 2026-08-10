@@ -4,11 +4,32 @@ param()
 
 $ErrorActionPreference = 'Continue'
 $SvcName = 'dnsonlien-dns'
+$NrptTag = 'dnsonlien-rbxcdn'
 $Report = @()
-function Rep($s) { $Report += $s; Write-Host $s }
+function Rep($s) { $script:Report += $s; Write-Host $s }
 
 Write-Host ''
 Write-Host '================  dnsonlien status  ================'
+
+Rep '  --- Mode ---'
+$nrpt = @(Get-DnsClientNrptRule -ErrorAction SilentlyContinue | Where-Object {
+    $_.Comment -eq $NrptTag -or $_.DisplayName -like 'dnsonlien*' -or $_.Namespace -eq '.rbxcdn.com'
+})
+$sysLocal = $false
+Get-DnsClientServerAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue | ForEach-Object {
+    if (@($_.ServerAddresses) -contains '127.0.0.1') { $script:sysLocal = $true }
+}
+if ($nrpt.Count -gt 0) {
+    foreach ($r in $nrpt) {
+        Rep ("    NRPT: {0} -> {1}" -f $r.Namespace, (($r.NameServers) -join ', '))
+    }
+    Rep '    Mode: Nrpt (only *.rbxcdn.com via proxy — normal DNS for everything else)'
+} elseif ($sysLocal) {
+    Rep '    Mode: Full/legacy (system DNS = 127.0.0.1 for ALL names)'
+} else {
+    Rep '    Mode: not configured (no NRPT, system DNS is not 127.0.0.1)'
+}
+
 Rep '  --- Network adapter used by default (route 0.0.0.0) ---'
 $route = Get-NetRoute -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue | Where-Object { $_.NextHop -notmatch '0\.0\.0\.0' } | Sort-Object RouteMetric | Select-Object -First 1
 if ($route) {
@@ -19,14 +40,13 @@ if ($route) {
 Rep '  --- Service ---'
 $svc = Get-Service -Name $SvcName -ErrorAction SilentlyContinue
 if (-not $svc) { Rep '  NOT INSTALLED' } else {
-    $col = if ($svc.Status -eq 'Running') { [ConsoleColor]::Green } else { [ConsoleColor]::Red }
     Rep ("  {0}: {1}" -f $SvcName, $svc.Status)
 }
 
 Rep '  --- Who owns port 53 ---'
 $listeners = Get-NetTCPConnection -LocalPort 53 -State Listen -ErrorAction SilentlyContinue
 if (-not $listeners) {
-    Rep '    NOBODY is listening on 53 (proxy is DOWN)' 
+    Rep '    NOBODY is listening on 53 (proxy is DOWN)'
 } else {
     foreach ($l in $listeners) {
         $p = Get-Process -Id $l.OwningProcess -ErrorAction SilentlyContinue
@@ -42,16 +62,35 @@ Get-DnsClientServerAddress -AddressFamily IPv4 | Where-Object { $_.ServerAddress
 }
 
 Rep '--- VPN / WARP / proxy adapters present? ---'
-$vpns = Get-NetAdapter | Where-Object { $_.Status -eq 'Up' -and $_.InterfaceDescription -match 'Virtual|TAP|TUN|WireGuard|WARP|Cloudflare|VPN|vEthernet' }
+$vpns = Get-NetAdapter | Where-Object { $_.Status -eq 'Up' -and $_.InterfaceDescription -match 'Virtual|TAP|TUN|WireGuard|WARP|Cloudflare|VPN|vEthernet|Radmin|VMware' }
 if ($vpns) { foreach ($v in $vpns) { Rep ("    ACTIVE: {0} ({1})" -f $v.Name, $v.InterfaceDescription) } }
 else { Rep '    none' }
-$warp = Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.ProcessName -match 'Cloudflare|WARP' }
-if ($warp) { Rep '    Cloudflare WARP process is RUNNING' }
+$warp = Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.ProcessName -match 'Cloudflare|WARP|warp-svc' }
+if ($warp) { Rep '    WARN: Cloudflare WARP process is RUNNING (can break DNS) - try disconnect' }
 
 Rep '--- DNS via our proxy (127.0.0.1) ---'
+$sw = [System.Diagnostics.Stopwatch]::StartNew()
 $r = Resolve-DnsName tr.rbxcdn.com -Server 127.0.0.1 -ErrorAction SilentlyContinue | Where-Object { $_.Type -eq 'A' } | Select-Object -First 1
-if ($r) { Rep ("    OK: tr.rbxcdn.com -> {0}" -f $r.IPAddress) }
-else { Rep '    FAIL: proxy returned no A record' }
+$sw.Stop()
+if ($r) { Rep ("    OK: tr.rbxcdn.com -> {0}  ({1} ms)" -f $r.IPAddress, $sw.ElapsedMilliseconds) }
+else { Rep ("    FAIL: proxy returned no A record  ({0} ms)" -f $sw.ElapsedMilliseconds) }
+
+Rep '--- System resolve (uses NRPT if installed) ---'
+$sw2 = [System.Diagnostics.Stopwatch]::StartNew()
+$sysR = Resolve-DnsName tr.rbxcdn.com -ErrorAction SilentlyContinue | Where-Object { $_.Type -eq 'A' } | Select-Object -First 1
+$sw2.Stop()
+if ($sysR) { Rep ("    OK: tr.rbxcdn.com -> {0}  ({1} ms)" -f $sysR.IPAddress, $sw2.ElapsedMilliseconds) }
+else { Rep ("    FAIL: system could not resolve tr.rbxcdn.com  ({0} ms)" -f $sw2.ElapsedMilliseconds) }
+
+Rep '--- Normal domain latency (should stay fast; not via DoH in Nrpt mode) ---'
+$sw3 = [System.Diagnostics.Stopwatch]::StartNew()
+$g = Resolve-DnsName dns.google -ErrorAction SilentlyContinue | Where-Object { $_.Type -eq 'A' } | Select-Object -First 1
+$sw3.Stop()
+if ($g) { Rep ("    OK: dns.google -> {0}  ({1} ms)" -f $g.IPAddress, $sw3.ElapsedMilliseconds) }
+else { Rep ("    FAIL: dns.google  ({0} ms)" -f $sw3.ElapsedMilliseconds) }
+if ($sysLocal -and $sw3.ElapsedMilliseconds -gt 500) {
+    Rep '    WARN: high latency on normal DNS — Full mode forces all names through proxy'
+}
 
 Rep '--- Direct DNS to 8.8.8.8 (UDP) to detect ISP spoofing ---'
 $d = Resolve-DnsName tr.rbxcdn.com -Server 8.8.8.8 -ErrorAction SilentlyContinue | Where-Object { $_.Type -eq 'A' } | Select-Object -First 1
@@ -84,11 +123,15 @@ try {
     $isPng = $b.Length -gt 8 -and $b[0] -eq 0x89 -and $b[1] -eq 0x50 -and $b[2] -eq 0x4E -and $b[3] -eq 0x47
     if ($isPng) { Rep ("    OK: image loaded ({0} bytes, PNG)" -f $b.Length) }
     else { Rep ("    WARN: got {0} bytes, not a PNG" -f $b.Length) }
+    try { $resp.Close() } catch { }
 } catch { Rep ("    FAIL: {0}" -f $_.Exception.Message) }
 
 Rep '===================================================='
 if ($Report.Count -gt 0) {
-    try { $Report | Set-Content -LiteralPath (Join-Path $PSScriptRoot '..\logs\check.txt') -Encoding UTF8 } catch {}
+    try {
+        $out = Join-Path $PSScriptRoot '..\logs\check.txt'
+        $Report | Set-Content -LiteralPath $out -Encoding UTF8
+    } catch {}
 }
 Write-Host ''
 Write-Host 'Full report saved to logs\check.txt - attach it if asking for help.'

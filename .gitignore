@@ -1,6 +1,9 @@
 # Build output (rebuilt automatically by install.bat)
 bin/
 
+# Packaged zip / release staging (local only)
+dist/
+
 # Runtime logs & local state
 logs/
 
