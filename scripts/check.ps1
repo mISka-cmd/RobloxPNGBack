@@ -37,10 +37,38 @@ if ($route) {
     Rep ("    Default gateway via: {0} (ifIndex {1})" -f $a.Name, $route.InterfaceIndex)
 } else { Rep '    NO default route found' }
 
+# CRITICAL: DNS=127.0.0.1 but nothing on :53 → no internet after reboot / service crash
+$portUp = $false
+try {
+    $c = New-Object System.Net.Sockets.TcpClient
+    $iar = $c.BeginConnect('127.0.0.1', 53, $null, $null)
+    if ($iar.AsyncWaitHandle.WaitOne(400)) { $c.EndConnect($iar); $portUp = $true }
+    $c.Close()
+} catch { }
+if ($sysLocal -and -not $portUp) {
+    Write-Host ''
+    Write-Host '!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!' -ForegroundColor Red
+    Write-Host ' CRITICAL: system DNS is 127.0.0.1 but proxy is DOWN' -ForegroundColor Red
+    Write-Host ' Internet will NOT work. Run uninstall.bat OR:' -ForegroundColor Red
+    Write-Host '   powershell -File scripts\recover-dns.ps1 -Force' -ForegroundColor Yellow
+    Write-Host '!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!' -ForegroundColor Red
+    Write-Host ''
+    Rep '  CRITICAL FAILSAFE: DNS=127.0.0.1 + port 53 down — run recover-dns.ps1 -Force'
+}
+
 Rep '  --- Service ---'
 $svc = Get-Service -Name $SvcName -ErrorAction SilentlyContinue
 if (-not $svc) { Rep '  NOT INSTALLED' } else {
     Rep ("  {0}: {1}" -f $SvcName, $svc.Status)
+    try {
+        $cfg = sc.exe qc $SvcName | Out-String
+        if ($cfg -match 'DELAYED') { Rep '    start: delayed-auto (good for reboot)' }
+        if ($cfg -match 'C:\\ProgramData\\dnsonlien') { Rep '    path: ProgramData (stable)' }
+        elseif ($cfg -match 'BINARY_PATH_NAME') { Rep ("    " + (($cfg -split "`n" | Where-Object { $_ -match 'BINARY' } | Select-Object -First 1))) }
+    } catch { }
+}
+if (Test-Path 'C:\ProgramData\dnsonlien\dnsonlien-dns.exe') {
+    Rep '  Install dir: C:\ProgramData\dnsonlien'
 }
 
 Rep '  --- Who owns port 53 ---'

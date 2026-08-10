@@ -2,24 +2,36 @@
 [CmdletBinding()]
 param(
     # Nrpt  = only *.rbxcdn.com via local proxy (default, does not touch system DNS)
-    # Full  = legacy: set adapter DNS to 127.0.0.1 (proxy forwards non-Roblox to upstream)
+    # Full  = legacy: set adapter DNS to 127.0.0.1 (DANGEROUS if service dies — use only if NRPT fails)
     [ValidateSet('Nrpt', 'Full')]
     [string]$Mode = 'Nrpt'
 )
 
 $ErrorActionPreference = 'Stop'
 $Scripts = $PSScriptRoot
-$Root   = Split-Path -Parent $Scripts
-$Src        = Join-Path $Root 'src\dnsonlien-dns.cs'
-$Exe        = Join-Path $Root 'bin\dnsonlien-dns.exe'
-$LogsDir    = Join-Path $Root 'logs'
-$BackupFile = Join-Path $Root 'backup\dns-backup.json'
-$LogFile    = Join-Path $Root 'logs\dnsonlien.log'
-$ProgressFile = Join-Path $Root 'logs\install-progress.txt'
+$PackageRoot = Split-Path -Parent $Scripts
+$InstallRoot = 'C:\ProgramData\dnsonlien'
+$Src        = Join-Path $PackageRoot 'src\dnsonlien-dns.cs'
+$BuildExe   = Join-Path $PackageRoot 'bin\dnsonlien-dns.exe'
+$Exe        = Join-Path $InstallRoot 'dnsonlien-dns.exe'
+$LogsDir    = Join-Path $InstallRoot 'logs'
+$BackupFile = Join-Path $InstallRoot 'backup\dns-backup.json'
+$LogFile    = Join-Path $InstallRoot 'logs\dnsonlien.log'
+$ProgressFile = Join-Path $InstallRoot 'logs\install-progress.txt'
+$RecoverPs1 = Join-Path $InstallRoot 'scripts\recover-dns.ps1'
 $SvcName    = 'dnsonlien-dns'
 $NrptTag    = 'dnsonlien-rbxcdn'
+$TaskName   = 'dnsonlien-dns-failsafe'
 
-foreach ($d in @($LogsDir, (Join-Path $Root 'backup'), (Join-Path $Root 'bin'))) {
+foreach ($d in @(
+    $LogsDir,
+    (Join-Path $InstallRoot 'backup'),
+    (Join-Path $InstallRoot 'scripts'),
+    (Join-Path $InstallRoot 'src'),
+    (Join-Path $PackageRoot 'bin'),
+    (Join-Path $PackageRoot 'logs'),
+    (Join-Path $PackageRoot 'backup')
+)) {
     New-Item -ItemType Directory -Path $d -Force | Out-Null
 }
 
@@ -44,12 +56,20 @@ function Test-Port([string]$ip, [int]$port) {
 }
 
 function Invoke-Compile {
-    if (-not (Test-Path $Src)) {
-        if (Test-Path $Exe) {
-            Log "Source not found in package; using prebuilt binary: $Exe"
+    $srcUse = $Src
+    $outBuild = $BuildExe
+    if (-not (Test-Path $srcUse)) {
+        $pkgExe = Join-Path $PackageRoot 'dnsonlien-dns.exe'
+        if (Test-Path $pkgExe) {
+            Log "Source not found; using prebuilt package binary: $pkgExe"
+            Copy-Item $pkgExe $outBuild -Force
             return
         }
-        throw 'Neither source (src\dnsonlien-dns.cs) nor prebuilt binary (bin\dnsonlien-dns.exe) found in package'
+        if (Test-Path $outBuild) {
+            Log "Using existing build: $outBuild"
+            return
+        }
+        throw 'Neither source nor prebuilt binary found in package'
     }
     $csc = @(
         'C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe',
@@ -57,17 +77,32 @@ function Invoke-Compile {
     ) | Where-Object { Test-Path $_ } | Select-Object -First 1
     if (-not $csc) { throw 'csc.exe not found' }
     Log "Compiling proxy... ($csc)"
-    $refs = @(
-        '/r:System.dll',
-        '/r:System.Core.dll',
-        '/r:System.ServiceProcess.dll'
-    )
-    $compileOut = & $csc /nologo /optimize+ /target:exe /out:$Exe @refs $Src 2>&1
-    if ($LASTEXITCODE -ne 0 -or -not (Test-Path $Exe)) {
+    $refs = @('/r:System.dll', '/r:System.Core.dll', '/r:System.ServiceProcess.dll')
+    $compileOut = & $csc /nologo /optimize+ /target:exe /out:$outBuild @refs $srcUse 2>&1
+    if ($LASTEXITCODE -ne 0 -or -not (Test-Path $outBuild)) {
         foreach ($l in $compileOut) { Log "  csc: $l" }
         throw 'Compilation failed'
     }
-    Log "Compiled OK: $Exe"
+    Log "Compiled OK: $outBuild"
+}
+
+function Publish-ToProgramData {
+    Log "Installing runtime to $InstallRoot (stable path for service after reboot)..."
+    Copy-Item $BuildExe $Exe -Force
+    Copy-Item (Join-Path $PackageRoot 'scripts\*.ps1') (Join-Path $InstallRoot 'scripts\') -Force
+    if (Test-Path (Join-Path $PackageRoot 'src\dnsonlien-dns.cs')) {
+        Copy-Item (Join-Path $PackageRoot 'src\dnsonlien-dns.cs') (Join-Path $InstallRoot 'src\') -Force
+    }
+    foreach ($b in @('install.bat','uninstall.bat','check.bat','README.md')) {
+        $p = Join-Path $PackageRoot $b
+        if (Test-Path $p) { Copy-Item $p $InstallRoot -Force }
+    }
+    # Keep a copy of package backup seed if ProgramData has none yet
+    $pkgBackup = Join-Path $PackageRoot 'backup\dns-backup.json'
+    if ((Test-Path $pkgBackup) -and -not (Test-Path $BackupFile)) {
+        Copy-Item $pkgBackup $BackupFile -Force
+    }
+    Log "Published: $Exe"
 }
 
 function Stop-ExistingService {
@@ -78,7 +113,7 @@ function Stop-ExistingService {
         Log "Stopping existing service '$SvcName'..."
         Stop-Service -Name $SvcName -Force -ErrorAction SilentlyContinue
         sc.exe delete $SvcName | Out-Null
-        Start-Sleep -Milliseconds 600
+        Start-Sleep -Milliseconds 800
     }
 }
 
@@ -135,16 +170,56 @@ function Get-UpstreamDnsString {
 }
 
 function Backup-Dns {
-    if (Test-Path $BackupFile) {
-        Log "DNS backup already exists, keeping original: $BackupFile"
-        return
-    }
+    # Always refresh backup if current DNS is real (not loopback) — safer for recover after reboot
     $rows = Get-DnsRows
-    if ($rows.Count -gt 0) {
-        $rows | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $BackupFile -Encoding UTF8
-        Log "DNS backup saved: $BackupFile ($($rows.Count) adapter(s))"
+    $real = @()
+    foreach ($r in $rows) {
+        $v4 = @($r.V4 | Where-Object { $_ -and $_ -ne '127.0.0.1' -and $_ -ne '0.0.0.0' })
+        if ($v4.Count -gt 0) {
+            $real += [pscustomobject]@{ Alias = $r.Alias; IfIndex = $r.IfIndex; V4 = $v4; V6 = @($r.V6) }
+        }
+    }
+    if ($real.Count -gt 0) {
+        $real | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $BackupFile -Encoding UTF8
+        Log "DNS backup saved: $BackupFile ($($real.Count) adapter(s))"
+        # Mirror into package folder if present
+        $pkgBakDir = Join-Path $PackageRoot 'backup'
+        try {
+            New-Item -ItemType Directory -Path $pkgBakDir -Force | Out-Null
+            Copy-Item $BackupFile (Join-Path $pkgBakDir 'dns-backup.json') -Force
+        } catch { }
+    } elseif (Test-Path $BackupFile) {
+        Log "Keeping existing DNS backup (current adapters use loopback or empty): $BackupFile"
     } else {
-        Log "WARN: no DNS servers found to back up"
+        Log 'WARN: no DNS servers found to back up'
+    }
+}
+
+function Clear-LoopbackSystemDns {
+    $up = Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object { $_.Status -eq 'Up' -and $_.InterfaceDescription -notmatch 'Loopback' }
+    foreach ($a in @($up)) {
+        $v4 = Get-DnsClientServerAddress -InterfaceIndex $a.ifIndex -AddressFamily IPv4 -ErrorAction SilentlyContinue
+        $v6 = Get-DnsClientServerAddress -InterfaceIndex $a.ifIndex -AddressFamily IPv6 -ErrorAction SilentlyContinue
+        if (@($v4.ServerAddresses) -contains '127.0.0.1') {
+            if (Test-Path $BackupFile) {
+                try {
+                    $rows = @(Get-Content -LiteralPath $BackupFile -Raw | ConvertFrom-Json)
+                    $match = $rows | Where-Object { $_.IfIndex -eq $a.ifIndex -or $_.Alias -eq $a.Name } | Select-Object -First 1
+                    $want = @($match.V4 | Where-Object { $_ -and $_ -ne '127.0.0.1' })
+                    if ($want.Count -gt 0) {
+                        Set-DnsClientServerAddress -InterfaceIndex $a.ifIndex -AddressFamily IPv4 -ServerAddresses $want -ErrorAction SilentlyContinue
+                        Log "Restored $($a.Name) IPv4 from backup (was 127.0.0.1)"
+                        continue
+                    }
+                } catch { }
+            }
+            Set-DnsClientServerAddress -InterfaceIndex $a.ifIndex -AddressFamily IPv4 -ResetServerAddresses -ErrorAction SilentlyContinue
+            Log "Reset $($a.Name) IPv4 to DHCP (was 127.0.0.1)"
+        }
+        if (@($v6.ServerAddresses) -contains '::1') {
+            Set-DnsClientServerAddress -InterfaceIndex $a.ifIndex -AddressFamily IPv6 -ResetServerAddresses -ErrorAction SilentlyContinue
+            Log "Reset $($a.Name) IPv6 (was ::1)"
+        }
     }
 }
 
@@ -168,13 +243,16 @@ function Set-NrptMode {
     Remove-DnsonlienNrpt
     $servers = @('127.0.0.1')
     if (Test-Port '::1' 53) { $servers = @('127.0.0.1', '::1') }
-    # Namespace with leading dot matches the domain and all subdomains
     Add-DnsClientNrptRule -Namespace '.rbxcdn.com' -NameServers $servers -Comment $NrptTag -DisplayName 'dnsonlien rbxcdn' -ErrorAction Stop | Out-Null
-    Log "NRPT rule installed: .rbxcdn.com -> $($servers -join ', ')  (system DNS unchanged)"
+    Log "NRPT rule installed: .rbxcdn.com -> $($servers -join ', ')  (system DNS unchanged — reboot-safe)"
 }
 
 function Set-LocalDns($rows) {
-    # Legacy Full mode: set both families correctly without wiping IPv4
+    Write-Host ''
+    Write-Host '  WARNING: Full mode sets system DNS to 127.0.0.1' -ForegroundColor Yellow
+    Write-Host '  If the service fails after reboot, internet can break.' -ForegroundColor Yellow
+    Write-Host '  Failsafe recover task is installed. Prefer Mode Nrpt.' -ForegroundColor Yellow
+    Write-Host ''
     $useV6 = Test-Port '::1' 53
     $count = @($rows).Count
     foreach ($r in $rows) {
@@ -187,21 +265,46 @@ function Set-LocalDns($rows) {
     Log "LEGACY Full mode: system DNS switched to 127.0.0.1$suffix on $count adapter(s)"
 }
 
+function Install-FailsafeTask {
+    # At boot + every 5 min: if DNS is 127.0.0.1 and proxy down → restore DNS
+    $tr = "powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$RecoverPs1`" -InstallRoot `"$InstallRoot`""
+    schtasks.exe /Delete /TN $TaskName /F 2>$null | Out-Null
+    # ONSTART delayed ~1 min after boot
+    $r1 = schtasks.exe /Create /TN $TaskName /TR $tr /SC ONSTART /RU SYSTEM /RL HIGHEST /DELAY 0001:00 /F 2>&1
+    Log "Failsafe scheduled task '$TaskName' (ONSTART+recover): $r1"
+    # Also register a second frequent check via schtasks /SC MINUTE
+    $task2 = $TaskName + '-poll'
+    schtasks.exe /Delete /TN $task2 /F 2>$null | Out-Null
+    $r2 = schtasks.exe /Create /TN $task2 /TR $tr /SC MINUTE /MO 5 /RU SYSTEM /RL HIGHEST /F 2>&1
+    Log "Failsafe poll task '$task2' every 5 min: $r2"
+}
+
 function Install-Service([string]$upstream) {
     $old = Get-Service -Name $SvcName -ErrorAction SilentlyContinue
     if ($old) {
         sc.exe delete $SvcName | Out-Null
-        Start-Sleep -Milliseconds 600
+        Start-Sleep -Milliseconds 800
     }
     Mark "before New-Service"
+    # Stable ProgramData path — survives reboot better than Desktop\Users
     $bin = '"' + $Exe + '" --run --logdir "' + $LogsDir + '" --upstream "' + $upstream + '"'
     New-Service -Name $SvcName -BinaryPathName $bin -DisplayName 'dnsonlien DNS over HTTPS proxy' -StartupType Automatic | Out-Null
     Mark "after New-Service"
-    sc.exe failure $SvcName reset= 3600 actions= restart/5000/restart/5000/restart/5000 | Out-Null
+
+    # Delayed auto-start: wait until network stack is up
+    sc.exe config $SvcName start= delayed-auto | Out-Null
+    sc.exe config $SvcName depend= Tcpip/Afd | Out-Null
+
+    # Restart twice, then run recover-dns (clears 127.0.0.1 if proxy stays dead)
+    $recoverCmd = 'powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "' + $RecoverPs1 + '" -InstallRoot "' + $InstallRoot + '"'
+    sc.exe failure $SvcName reset= 86400 actions= restart/5000/restart/15000/run/30000 | Out-Null
+    sc.exe failure $SvcName command= $recoverCmd | Out-Null
     Mark "after sc failure"
+
     Start-Service -Name $SvcName
     Mark "after Start-Service"
-    Log "Service '$SvcName' installed and started (upstream=$upstream)"
+    Log "Service '$SvcName' installed (delayed-auto, depend Tcpip/Afd, failsafe recover)"
+    Log "  Image: $bin"
 }
 
 function Wait-ProxyReady {
@@ -235,11 +338,25 @@ function Test-Roblox {
     if (-not $r) { Log "WARN: tr.rbxcdn.com did not resolve via proxy"; $ok = $false }
     else { Log "OK: tr.rbxcdn.com -> $($r.IPAddress) (via 127.0.0.1)" }
 
-    # System resolver (NRPT path) — only meaningful after NRPT is applied
     if ($Mode -eq 'Nrpt') {
         $sys = Resolve-DnsName tr.rbxcdn.com -ErrorAction SilentlyContinue | Where-Object { $_.Type -eq 'A' } | Select-Object -First 1
         if ($sys) { Log "OK: system resolve tr.rbxcdn.com -> $($sys.IPAddress) (NRPT)" }
         else { Log "WARN: system resolve of tr.rbxcdn.com failed (NRPT may need a moment / flush)" }
+
+        # Critical: normal internet must work via system DNS (not loopback)
+        $g = Resolve-DnsName dns.google -ErrorAction SilentlyContinue | Where-Object { $_.Type -eq 'A' } | Select-Object -First 1
+        if ($g) { Log "OK: normal DNS dns.google -> $($g.IPAddress) (reboot-safe path)" }
+        else { Log "WARN: normal domain resolve failed"; $ok = $false }
+
+        $bad = $false
+        foreach ($a in Get-RealAdapters) {
+            $v4 = Get-DnsClientServerAddress -InterfaceIndex $a.ifIndex -AddressFamily IPv4 -ErrorAction SilentlyContinue
+            if (@($v4.ServerAddresses) -contains '127.0.0.1') {
+                Log "CRITICAL: adapter $($a.Name) still has DNS 127.0.0.1 — will break internet if service dies!"
+                $bad = $true
+            }
+        }
+        if ($bad) { $ok = $false }
     }
 
     try {
@@ -266,13 +383,18 @@ Write-Host ''
 Write-Host '============================================'
 Write-Host '  dnsonlien - Roblox image DNS fix (DoH)'
 Write-Host "  Mode: $Mode"
+Write-Host "  Install dir: $InstallRoot"
 Write-Host '============================================'
 Write-Host ''
 
 try {
     Mark "start mode=$Mode"
+    if ($Mode -eq 'Full') {
+        Write-Host '  You selected Full mode. Prefer default Nrpt unless NRPT fails.' -ForegroundColor Yellow
+    }
     Stop-ExistingService
     Invoke-Compile
+    Publish-ToProgramData
     Warn-Conflicts
 
     $svcRunning = (Get-Service -Name $SvcName -ErrorAction SilentlyContinue).Status -eq 'Running'
@@ -293,6 +415,7 @@ try {
     $upstream = Get-UpstreamDnsString
     Log "Upstream DNS for non-Roblox forward: $upstream"
     Install-Service $upstream
+    Install-FailsafeTask
 
     if (-not (Wait-ProxyReady)) {
         Log 'WARN: proxy port 53 not responding after start'
@@ -306,30 +429,7 @@ try {
     }
 
     if ($Mode -eq 'Nrpt') {
-        # Ensure we are not leaving a previous Full-mode 127.0.0.1 on adapters
-        foreach ($a in Get-RealAdapters) {
-            $v4 = Get-DnsClientServerAddress -InterfaceIndex $a.ifIndex -AddressFamily IPv4 -ErrorAction SilentlyContinue
-            if (@($v4.ServerAddresses) -contains '127.0.0.1') {
-                if (Test-Path $BackupFile) {
-                    try {
-                        $rows = @(Get-Content -LiteralPath $BackupFile -Raw | ConvertFrom-Json)
-                        $match = $rows | Where-Object { $_.IfIndex -eq $a.ifIndex -or $_.Alias -eq $a.Name } | Select-Object -First 1
-                        if ($match -and @($match.V4).Count -gt 0) {
-                            Set-DnsClientServerAddress -InterfaceIndex $a.ifIndex -AddressFamily IPv4 -ServerAddresses @($match.V4) -ErrorAction SilentlyContinue
-                            Log "Restored adapter $($a.Name) DNS from backup (leaving Full mode)"
-                        } else {
-                            Set-DnsClientServerAddress -InterfaceIndex $a.ifIndex -AddressFamily IPv4 -ResetServerAddresses -ErrorAction SilentlyContinue
-                            Log "Reset adapter $($a.Name) DNS to DHCP (was 127.0.0.1)"
-                        }
-                    } catch {
-                        Set-DnsClientServerAddress -InterfaceIndex $a.ifIndex -AddressFamily IPv4 -ResetServerAddresses -ErrorAction SilentlyContinue
-                    }
-                } else {
-                    Set-DnsClientServerAddress -InterfaceIndex $a.ifIndex -AddressFamily IPv4 -ResetServerAddresses -ErrorAction SilentlyContinue
-                    Log "Reset adapter $($a.Name) DNS to DHCP (was 127.0.0.1)"
-                }
-            }
-        }
+        Clear-LoopbackSystemDns
         Set-NrptMode
     } else {
         Remove-DnsonlienNrpt
@@ -353,13 +453,15 @@ try {
         Write-Host '  should load now. The service works automatically.'
         if ($Mode -eq 'Nrpt') {
             Write-Host '  Only *.rbxcdn.com uses the local proxy — other apps'
-            Write-Host '  keep normal DNS (no extra ping for games).'
+            Write-Host '  keep normal DNS. Reboot will NOT kill internet.'
+        } else {
+            Write-Host '  Full mode: failsafe will restore DNS if proxy dies.'
         }
         Write-Host '  Use check.bat to verify anytime.'
     } else {
         Write-Host '  Installed, but final verification had warnings.'
         Write-Host '  Run check.bat to see details.'
-        Write-Host '  If Cloudflare WARP is on - try disconnecting it.'
+        Write-Host '  If no internet: run uninstall.bat or scripts\recover-dns.ps1 -Force'
     }
     Write-Host '--------------------------------------------------------'
     Write-Host ''
@@ -367,6 +469,7 @@ try {
     Mark ("FATAL: " + $_.Exception.Message)
     Write-Host ''
     Write-Host "ERROR: $($_.Exception.Message)" -ForegroundColor Red
+    Write-Host 'If internet is broken, run: scripts\recover-dns.ps1 -Force' -ForegroundColor Yellow
     Write-Host ''
     exit 1
 }

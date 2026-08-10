@@ -76,12 +76,34 @@ namespace DnsonlienDns
             ServiceName = "dnsonlien-dns";
             CanStop = true;
             CanShutdown = true;
-            AutoLog = false;
+            AutoLog = true; // write start/stop failures to Windows Event Log
         }
 
-        protected override void OnStart(string[] args) { Proxy.Start(); }
-        protected override void OnStop() { Proxy.Stop(); }
-        protected override void OnShutdown() { Proxy.Stop(); }
+        protected override void OnStart(string[] args)
+        {
+            try
+            {
+                // Network may not be ready right after boot; give SCM more time
+                RequestAdditionalTime(30000);
+                Program.Log("service OnStart");
+                Proxy.Start();
+            }
+            catch (Exception ex)
+            {
+                Program.Log("service OnStart FAILED: " + ex.Message);
+                throw;
+            }
+        }
+
+        protected override void OnStop()
+        {
+            try { Proxy.Stop(); } catch (Exception ex) { Program.Log("OnStop: " + ex.Message); }
+        }
+
+        protected override void OnShutdown()
+        {
+            try { Proxy.Stop(); } catch { }
+        }
     }
 
     static class Proxy
@@ -116,10 +138,15 @@ namespace DnsonlienDns
         public static void Start()
         {
             StopFlag = false;
-            Doh.WarmUp();
+            // Bind listeners first so DNS works ASAP; warm DoH in background (boot may have no net yet)
             StartListener(IPAddress.Loopback);
             StartListener(IPAddress.IPv6Loopback);
             Program.Log("listeners up; upstream=" + string.Join(",", Program.Upstreams));
+            ThreadPool.QueueUserWorkItem(_ =>
+            {
+                try { Doh.WarmUp(); Program.Log("DoH warm-up done"); }
+                catch (Exception ex) { Program.Log("DoH warm-up: " + ex.Message); }
+            });
         }
 
         public static void Stop()
