@@ -88,8 +88,13 @@ Get-Process dnsonlien-dns -ErrorAction SilentlyContinue | Stop-Process -Force -E
 # 2. Remove failsafe scheduled tasks
 Log 'Step 2/5 - remove failsafe scheduled tasks...'
 foreach ($tn in $TaskNames) {
-    $out = schtasks.exe /Delete /TN $tn /F 2>&1
-    Log "  $tn : $out"
+    # PS 5.1 + ErrorAction Stop treats schtasks stderr as terminating; suppress safely
+    $prev = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    $out = schtasks.exe /Delete /TN $tn /F 2>&1 | ForEach-Object { "$_" }
+    $code = $LASTEXITCODE
+    $ErrorActionPreference = $prev
+    Log "  $tn : exit=$code $out"
 }
 
 # 3. Remove NRPT

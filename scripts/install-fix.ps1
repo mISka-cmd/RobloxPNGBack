@@ -37,12 +37,33 @@ foreach ($d in @(
 
 function Log([string]$m) {
     $line = "{0}  {1}" -f (Get-Date -Format 'HH:mm:ss'), $m
-    Add-Content -LiteralPath $LogFile -Value $line -Encoding UTF8
+    try { Add-Content -LiteralPath $LogFile -Value $line -Encoding UTF8 } catch { }
+    # Mirror into package folder so failures are visible even if ProgramData write fails
+    try {
+        $pkgLog = Join-Path $PackageRoot 'logs\dnsonlien.log'
+        Add-Content -LiteralPath $pkgLog -Value $line -Encoding UTF8
+    } catch { }
     Write-Host $line
 }
 
 function Mark([string]$m) {
     try { Add-Content -LiteralPath $ProgressFile -Value ("{0}  {1}" -f (Get-Date -Format 'HH:mm:ss.fff'), $m) -Encoding UTF8 } catch { }
+}
+
+# Native exe (schtasks/sc/csc) write to stderr; with $ErrorActionPreference=Stop that becomes a terminating
+# error in PS 5.1 ("Не удается найти указанный файл" when task is missing). Always run them under Continue.
+function Invoke-Native {
+    param([scriptblock]$Command)
+    $prev = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        $out = & $Command 2>&1
+        $code = $LASTEXITCODE
+        $text = ($out | ForEach-Object { "$_" }) -join ' '
+        return [pscustomobject]@{ ExitCode = $code; Text = $text.Trim() }
+    } finally {
+        $ErrorActionPreference = $prev
+    }
 }
 
 function Test-Port([string]$ip, [int]$port) {
@@ -78,9 +99,9 @@ function Invoke-Compile {
     if (-not $csc) { throw 'csc.exe not found' }
     Log "Compiling proxy... ($csc)"
     $refs = @('/r:System.dll', '/r:System.Core.dll', '/r:System.ServiceProcess.dll')
-    $compileOut = & $csc /nologo /optimize+ /target:exe /out:$outBuild @refs $srcUse 2>&1
-    if ($LASTEXITCODE -ne 0 -or -not (Test-Path $outBuild)) {
-        foreach ($l in $compileOut) { Log "  csc: $l" }
+    $r = Invoke-Native { & $csc /nologo /optimize+ /target:exe /out:$outBuild @refs $srcUse }
+    if ($r.ExitCode -ne 0 -or -not (Test-Path $outBuild)) {
+        if ($r.Text) { Log "  csc: $($r.Text)" }
         throw 'Compilation failed'
     }
     Log "Compiled OK: $outBuild"
@@ -88,19 +109,31 @@ function Invoke-Compile {
 
 function Publish-ToProgramData {
     Log "Installing runtime to $InstallRoot (stable path for service after reboot)..."
-    Copy-Item $BuildExe $Exe -Force
-    Copy-Item (Join-Path $PackageRoot 'scripts\*.ps1') (Join-Path $InstallRoot 'scripts\') -Force
+    if (-not (Test-Path $BuildExe)) {
+        throw "Build exe missing: $BuildExe"
+    }
+    Copy-Item -LiteralPath $BuildExe -Destination $Exe -Force
+    $scriptDest = Join-Path $InstallRoot 'scripts'
+    Get-ChildItem -LiteralPath (Join-Path $PackageRoot 'scripts') -Filter '*.ps1' -ErrorAction Stop | ForEach-Object {
+        Copy-Item -LiteralPath $_.FullName -Destination $scriptDest -Force
+    }
     if (Test-Path (Join-Path $PackageRoot 'src\dnsonlien-dns.cs')) {
-        Copy-Item (Join-Path $PackageRoot 'src\dnsonlien-dns.cs') (Join-Path $InstallRoot 'src\') -Force
+        Copy-Item -LiteralPath (Join-Path $PackageRoot 'src\dnsonlien-dns.cs') -Destination (Join-Path $InstallRoot 'src\') -Force
     }
     foreach ($b in @('install.bat','uninstall.bat','check.bat','README.md')) {
         $p = Join-Path $PackageRoot $b
-        if (Test-Path $p) { Copy-Item $p $InstallRoot -Force }
+        if (Test-Path -LiteralPath $p) { Copy-Item -LiteralPath $p -Destination $InstallRoot -Force }
     }
     # Keep a copy of package backup seed if ProgramData has none yet
     $pkgBackup = Join-Path $PackageRoot 'backup\dns-backup.json'
-    if ((Test-Path $pkgBackup) -and -not (Test-Path $BackupFile)) {
-        Copy-Item $pkgBackup $BackupFile -Force
+    if ((Test-Path -LiteralPath $pkgBackup) -and -not (Test-Path -LiteralPath $BackupFile)) {
+        Copy-Item -LiteralPath $pkgBackup -Destination $BackupFile -Force
+    }
+    if (-not (Test-Path -LiteralPath $Exe)) {
+        throw "Publish failed: exe not at $Exe"
+    }
+    if (-not (Test-Path -LiteralPath $RecoverPs1)) {
+        throw "Publish failed: recover script not at $RecoverPs1"
     }
     Log "Published: $Exe"
 }
@@ -112,7 +145,7 @@ function Stop-ExistingService {
     if ($old) {
         Log "Stopping existing service '$SvcName'..."
         Stop-Service -Name $SvcName -Force -ErrorAction SilentlyContinue
-        sc.exe delete $SvcName | Out-Null
+        Invoke-Native { sc.exe delete $SvcName } | Out-Null
         Start-Sleep -Milliseconds 800
     }
 }
@@ -267,22 +300,32 @@ function Set-LocalDns($rows) {
 
 function Install-FailsafeTask {
     # At boot + every 5 min: if DNS is 127.0.0.1 and proxy down -> restore DNS
-    $tr = "powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$RecoverPs1`" -InstallRoot `"$InstallRoot`""
-    schtasks.exe /Delete /TN $TaskName /F 2>$null | Out-Null
-    # ONSTART delayed ~1 min after boot
-    $r1 = schtasks.exe /Create /TN $TaskName /TR $tr /SC ONSTART /RU SYSTEM /RL HIGHEST /DELAY 0001:00 /F 2>&1
-    Log "Failsafe scheduled task '$TaskName' (ONSTART+recover): $r1"
-    # Also register a second frequent check via schtasks /SC MINUTE
+    # IMPORTANT: never let schtasks stderr abort install (PS 5.1 + ErrorAction Stop)
+    $psExe = Join-Path $env:WINDIR 'System32\WindowsPowerShell\v1.0\powershell.exe'
+    if (-not (Test-Path -LiteralPath $psExe)) { $psExe = 'powershell.exe' }
+    $tr = "`"$psExe`" -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$RecoverPs1`" -InstallRoot `"$InstallRoot`""
+
+    Invoke-Native { schtasks.exe /Delete /TN $TaskName /F } | Out-Null
+    $r1 = Invoke-Native { schtasks.exe /Create /TN $TaskName /TR $tr /SC ONSTART /RU SYSTEM /DELAY 0001:00 /F }
+    Log "Failsafe task '$TaskName' exit=$($r1.ExitCode) $($r1.Text)"
+
     $task2 = $TaskName + '-poll'
-    schtasks.exe /Delete /TN $task2 /F 2>$null | Out-Null
-    $r2 = schtasks.exe /Create /TN $task2 /TR $tr /SC MINUTE /MO 5 /RU SYSTEM /RL HIGHEST /F 2>&1
-    Log "Failsafe poll task '$task2' every 5 min: $r2"
+    Invoke-Native { schtasks.exe /Delete /TN $task2 /F } | Out-Null
+    $r2 = Invoke-Native { schtasks.exe /Create /TN $task2 /TR $tr /SC MINUTE /MO 5 /RU SYSTEM /F }
+    Log "Failsafe poll '$task2' exit=$($r2.ExitCode) $($r2.Text)"
+    # Non-fatal: service still works without scheduled failsafe
+    if ($r1.ExitCode -ne 0 -or $r2.ExitCode -ne 0) {
+        Log 'WARN: failsafe scheduled task setup had errors (install continues)'
+    }
 }
 
 function Install-Service([string]$upstream) {
+    if (-not (Test-Path -LiteralPath $Exe)) {
+        throw "Service binary missing before install: $Exe (Publish-ToProgramData must run first)"
+    }
     $old = Get-Service -Name $SvcName -ErrorAction SilentlyContinue
     if ($old) {
-        sc.exe delete $SvcName | Out-Null
+        Invoke-Native { sc.exe delete $SvcName } | Out-Null
         Start-Sleep -Milliseconds 800
     }
     Mark "before New-Service"
@@ -292,16 +335,22 @@ function Install-Service([string]$upstream) {
     Mark "after New-Service"
 
     # Delayed auto-start: wait until network stack is up
-    sc.exe config $SvcName start= delayed-auto | Out-Null
-    sc.exe config $SvcName depend= Tcpip/Afd | Out-Null
+    Invoke-Native { sc.exe config $SvcName start= delayed-auto } | Out-Null
+    Invoke-Native { sc.exe config $SvcName depend= Tcpip/Afd } | Out-Null
 
     # Restart twice, then run recover-dns (clears 127.0.0.1 if proxy stays dead)
-    $recoverCmd = 'powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "' + $RecoverPs1 + '" -InstallRoot "' + $InstallRoot + '"'
-    sc.exe failure $SvcName reset= 86400 actions= restart/5000/restart/15000/run/30000 | Out-Null
-    sc.exe failure $SvcName command= $recoverCmd | Out-Null
+    $psExe = Join-Path $env:WINDIR 'System32\WindowsPowerShell\v1.0\powershell.exe'
+    # sc.exe: space after '=', whole command as one token
+    $recoverCmd = "`"$psExe`" -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$RecoverPs1`" -InstallRoot `"$InstallRoot`""
+    Invoke-Native { sc.exe failure $SvcName reset= 86400 actions= restart/5000/restart/15000/run/30000 } | Out-Null
+    Invoke-Native { sc.exe failure $SvcName command= $recoverCmd } | Out-Null
     Mark "after sc failure"
 
-    Start-Service -Name $SvcName
+    try {
+        Start-Service -Name $SvcName -ErrorAction Stop
+    } catch {
+        throw "Start-Service failed for '$SvcName' (exe=$Exe): $($_.Exception.Message)"
+    }
     Mark "after Start-Service"
     Log "Service '$SvcName' installed (delayed-auto, depend Tcpip/Afd, failsafe recover)"
     Log "  Image: $bin"
