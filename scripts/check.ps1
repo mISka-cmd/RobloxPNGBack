@@ -89,6 +89,20 @@ Get-DnsClientServerAddress -AddressFamily IPv4 | Where-Object { $_.ServerAddress
     Rep ("    {0}: {1}" -f $_.InterfaceAlias, ($_.ServerAddresses -join ', '))
 }
 
+Rep '--- zapret / DPI tools ---'
+$zapretSvc = Get-Service -Name 'zapret' -ErrorAction SilentlyContinue
+$winws = @(Get-Process -Name 'winws','goodbyedpi' -ErrorAction SilentlyContinue)
+if ($zapretSvc) { Rep ("    service zapret: {0}" -f $zapretSvc.Status) }
+if ($winws.Count -gt 0) {
+    foreach ($p in $winws) { Rep ("    process: {0} PID {1}" -f $p.ProcessName, $p.Id) }
+}
+if ($zapretSvc -or $winws.Count -gt 0) {
+    Rep '    OK: zapret/winws detected — usually COMPATIBLE with dnsonlien Nrpt mode'
+    Rep '    (zapret = DPI bypass; dnsonlien = rbxcdn DNS only — keep both)'
+} else {
+    Rep '    none detected (optional for RU users)'
+}
+
 Rep '--- VPN / WARP / proxy adapters present? ---'
 $vpns = Get-NetAdapter | Where-Object { $_.Status -eq 'Up' -and $_.InterfaceDescription -match 'Virtual|TAP|TUN|WireGuard|WARP|Cloudflare|VPN|vEthernet|Radmin|VMware' }
 if ($vpns) { foreach ($v in $vpns) { Rep ("    ACTIVE: {0} ({1})" -f $v.Name, $v.InterfaceDescription) } }

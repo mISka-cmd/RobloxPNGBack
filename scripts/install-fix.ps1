@@ -316,6 +316,15 @@ function Wait-ProxyReady {
 }
 
 function Warn-Conflicts {
+    # zapret / winws — different job (DPI); OK with Nrpt mode
+    $zapretSvc = Get-Service -Name 'zapret' -ErrorAction SilentlyContinue
+    $winws = Get-Process -Name 'winws','goodbyedpi','WinDivert' -ErrorAction SilentlyContinue
+    if ($zapretSvc -or $winws) {
+        $st = if ($zapretSvc) { $zapretSvc.Status } else { 'n/a' }
+        Log "INFO: zapret/winws detected (service=$st). Usually compatible — keep zapret ON; use Nrpt mode (default)."
+        Log "INFO: zapret fixes DPI; dnsonlien fixes rbxcdn DNS spoofing. They solve different problems."
+    }
+
     $warp = Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.ProcessName -match 'warp|CloudflareWARP|Cloudflare' }
     if ($warp) {
         Log "WARN: Cloudflare WARP (or similar) is running - it can fight local DNS. Prefer disconnect WARP while using dnsonlien."
