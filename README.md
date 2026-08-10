@@ -1,174 +1,270 @@
-# dnsonlien — фикс картинок в Roblox
+# dnsonlien — фикс картинок Roblox (DNS)
 
 [![Release](https://img.shields.io/github/v/release/mISka-cmd/RobloxPNGBack?label=release)](https://github.com/mISka-cmd/RobloxPNGBack/releases/latest)
 [![Downloads](https://img.shields.io/github/downloads/mISka-cmd/RobloxPNGBack/total?label=downloads)](https://github.com/mISka-cmd/RobloxPNGBack/releases/latest)
 [![License](https://img.shields.io/badge/license-use%20freely-blue)](https://github.com/mISka-cmd/RobloxPNGBack)
 
-### ⬇️ Скачать (Windows)
+Локальный **DNS-over-HTTPS** прокси для Windows. Чинит **аватарки, миниатюры и маркетплейс** в Roblox, когда провайдер в РФ **подменяет DNS** для `*.rbxcdn.com`.
 
-**[dnsonlien-windows.zip](https://github.com/mISka-cmd/RobloxPNGBack/releases/latest/download/dnsonlien-windows.zip)**  
-→ распаковать → **`install.bat`** от имени администратора → перезапустить Roblox.
+> **English:** Fixes broken Roblox CDN images when the ISP spoofs plain DNS for `*.rbxcdn.com`.  
+> A tiny service on `127.0.0.1:53` answers **only those names** via DoH (Cloudflare / Google).  
+> Default **NRPT** mode leaves your system DNS alone — no extra ping for games, Discord, Steam.  
+> Works **with zapret** (DPI). Download the zip, run `install.bat` as Admin, restart Roblox.
 
-Все релизы: https://github.com/mISka-cmd/RobloxPNGBack/releases  
+---
 
-> **English:** This tool fixes broken Roblox images (avatars, thumbnails, marketplace) in Russia.
-> The ISP spoils plain DNS answers for `*.rbxcdn.com`, so a tiny local service on `127.0.0.1:53`
-> resolves **only those CDN names** over **DNS-over-HTTPS** (Cloudflare, fallback Google).
-> Normal DNS for games, Discord, browsers stays on your usual servers — no extra ping.
+## Скачать
 
-**Проблема:** провайдер перехватывает и «портит» обычный DNS-ответ для доменов `*.rbxcdn.com`
-(серверов, с которых Roblox грузит все картинки: аватарки, миниатюры игр, маркетплейс).
-`tr.rbxcdn.com` не резолвится → картинки не грузятся. Один только **zapret** это не чинит:
-у него другая задача (DPI), а здесь именно **подмена DNS**, не «резание» TCP/HTTPS.
+**[dnsonlien-windows.zip](https://github.com/mISka-cmd/RobloxPNGBack/releases/latest/download/dnsonlien-windows.zip)**
 
-**Решение:** этот инструмент ставит маленький локальный DNS-сервис на `127.0.0.1:53` и
-через **NRPT** (Name Resolution Policy Table) Windows направляет на него **только** `*.rbxcdn.com`.
-Остальной интернет идёт через ваши обычные DNS — **без лишнего пинга** и без поломки других игр.
+1. Распаковать  
+2. **`install.bat`** → «Запуск от имени администратора»  
+3. Перезапустить Roblox  
 
-Никаких правок в файл `hosts` и никаких скачиваний — всё компилируется локально.
+Релизы: https://github.com/mISka-cmd/RobloxPNGBack/releases  
 
-## Совместимость с zapret (РФ)
+Репозиторий: https://github.com/mISka-cmd/RobloxPNGBack  
 
-**Можно и нужно использовать вместе.** Они не заменяют друг друга:
+---
 
-| | **zapret** | **dnsonlien** |
-|--|------------|---------------|
-| Проблема | DPI / блокировки сайтов и сервисов | Подмена DNS у `*.rbxcdn.com` (картинки Roblox) |
-| Как | WinDivert (`winws`), фильтр пакетов | Локальный DoH + NRPT только для CDN |
-| Порт 53 | Обычно не занимает | Слушает `127.0.0.1:53` только для rbxcdn |
+## Проблема и решение
 
-**Как жить вместе:**
+| | |
+|--|--|
+| **Проблема** | Провайдер портит обычный DNS для `*.rbxcdn.com` (CDN картинок Roblox). `tr.rbxcdn.com` не резолвится → картинки не грузятся. |
+| **Не помогает** | Один только **zapret** — он про **DPI**, а здесь **подмена DNS**. |
+| **Решение** | Служба `dnsonlien-dns` на `127.0.0.1:53` + **NRPT**: в прокси идут **только** `*.rbxcdn.com`. Остальной DNS — как был (8.8.8.8 / DHCP / …). |
 
-1. Zapret оставляй включённым как обычно (службу **не** выключай «ради dnsonlien»).
-2. Ставь dnsonlien **v1.1.1+** в режиме **Nrpt** (это default у `install.bat`).
-3. **Cloudflare WARP** лучше выключить — он чаще мешает, чем zapret.
-4. Не ставь dnsonlien в `-Mode Full`, если zapret уже в системе: Full гоняет весь DNS через `127.0.0.1` и при падении службы убивает интернет.
+Файл `hosts` не трогается. Исходники в комплекте; при установке можно скомпилировать локально (`csc` из .NET Framework).
 
-Если DoH (Cloudflare/Google) режется DPI, dnsonlien всё равно может отдать картинки через **встроенный override** CloudFront IP.
+---
 
-## Структура проекта
+## Быстрый старт
 
-```
-dnsonlien/
-│
-├── install.bat              ← УСТАНОВКА (двойной клик, от админа)
-├── uninstall.bat            ← УДАЛЕНИЕ / откат (двойной клик, от админа)
-├── check.bat                ← ПРОВЕРКА статуса (двойной клик, от админа)
-├── README.md                ← эта инструкция
-│
-├── src\                     ← исходный код
-│   └── dnsonlien-dns.cs     ←   DNS-прокси (C#)
-│
-├── scripts\                 ← служебные скрипты
-│   ├── install-fix.ps1
-│   ├── uninstall-fix.ps1
-│   ├── recover-dns.ps1      ←   failsafe «вернуть DNS», если инет умер
-│   └── check.ps1
-│
-├── bin\                     ← готовый исполняемый файл
-│   └── dnsonlien-dns.exe    ←   его запускает служба
-│
-├── logs\                    ← журналы
-│   ├── dnsonlien.log        ←   журнал установки
-│   ├── install-progress.txt ←   шаги установки (для отладки)
-│   └── dnsonlien-dns.log    ←   журнал работы службы
-│
-└── backup\                  ← бэкап ваших DNS-настроек
-    └── dns-backup.json
-```
+| Действие | Файл | Результат |
+|----------|------|-----------|
+| Установить | `install.bat` (админ) | Служба + NRPT, картинки после рестарта Roblox |
+| Проверить | `check.bat` (админ) | Режим, порт 53, zapret/WARP, тест PNG |
+| Выключить | `uninstall.bat` (админ) | **Один раз** — полный откат |
+| Аварийно вернуть DNS | `scripts\recover-dns.ps1 -Force` | Если «нет интернета» и DNS = 127.0.0.1 |
 
-## Установка
+После install в `check.bat` должно быть примерно:
 
-1. Нажмите правой кнопкой на **`install.bat`** → **«Запуск от имени администратора»**
-   (или просто двойной клик — спросит разрешение само).
-2. Дождитесь сообщения `FIX APPLIED SUCCESSFULLY`.
-3. Закройте и заново запустите Roblox — картинки должны появиться.
+- Mode: **Nrpt**  
+- Ethernet DNS: **не** `127.0.0.1` (например `8.8.8.8`)  
+- Service: **Running**  
+- `tr.rbxcdn.com` → OK  
 
-Служба ставится в **`C:\ProgramData\dnsonlien`** (не с Desktop), со **delayed auto-start** —
-после перезагрузки интернет **не должен** отваливаться.
+---
+
+## Установка (подробно)
+
+1. Правой кнопкой **`install.bat`** → **Запуск от имени администратора** (или двойной клик — UAC сам).  
+2. Дождаться `FIX APPLIED SUCCESSFULLY` (или warnings + смотреть `check.bat`).  
+3. Полностью закрыть и снова открыть Roblox.  
+
+### Что ставится
+
+| Компонент | Куда / как |
+|-----------|------------|
+| Бинарник и скрипты | `C:\ProgramData\dnsonlien\` (стабильный путь, не Desktop) |
+| Служба Windows | `dnsonlien-dns`, **delayed auto-start**, depend `Tcpip`/`Afd` |
+| DNS системы | **Не меняется** (режим Nrpt) |
+| NRPT | `.rbxcdn.com` → `127.0.0.1` |
+| Бэкап DNS | `C:\ProgramData\dnsonlien\backup\dns-backup.json` |
+| Failsafe | задачи `dnsonlien-dns-failsafe` (+ poll) + `recover-dns.ps1` |
 
 ### Важно
 
-- **zapret** — оставляй; с Nrpt-режимом обычно **не конфликтует** (см. раздел выше).
-- Если включён **Cloudflare WARP** — лучше отключить: он чаще ломает DNS, чем zapret.
-- Для других игр **ничего выключать не нужно**: системный DNS не перехватывается целиком (режим Nrpt).
+- **zapret** оставляй включённым — обычно **совместим** (см. ниже).  
+- **Cloudflare WARP** лучше выключить — часто ломает DNS.  
+- Другие игры / Discord **не нужно** выключать dnsonlien: при Nrpt он не «жрёт» их DNS.  
+- Бери релиз **v1.1.5+** (или latest).  
 
-### Нет интернета после перезагрузки?
+### Режим Full (не рекомендуется)
 
-Так бывало на **старых** версиях: весь DNS был `127.0.0.1`, а служба не поднялась.
-
-1. Запустите **`uninstall.bat`** от администратора — DNS восстановится.  
-2. Или:  
-   `powershell -NoProfile -ExecutionPolicy Bypass -File scripts\recover-dns.ps1 -Force`  
-3. Поставьте **свежий** release (v1.1.1+) и снова `install.bat` (режим Nrpt).
-
-## Что происходит при установке
-
-- компилируется `bin\dnsonlien-dns.exe` из `src\dnsonlien-dns.cs`;
-- ставится служба Windows `dnsonlien-dns` с автозапуском;
-- добавляется **NRPT-правило**: только `*.rbxcdn.com` → `127.0.0.1`
-  (ваши DNS на адаптере **не меняются**);
-- прежние DNS-настройки сохраняются в `backup\dns-backup.json` (на случай legacy-режима);
-- самопроверка: резолв `tr.rbxcdn.com` + загрузка тестовой картинки.
-
-### Режим Full (не по умолчанию)
-
-Если NRPT по какой-то причине не подходит, можно поставить legacy-режим
-(весь DNS системы через прокси, но **не-Roblox** уходит быстрым UDP на ваш upstream):
+Весь DNS адаптера = `127.0.0.1`. Если служба не поднялась после ребута — **нет интернета**.
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts\install-fix.ps1 -Mode Full
 ```
 
-Обычным пользователям **Mode Full не нужен**.
+Обычным пользователям **не нужен**. С zapret тем более используй только **Nrpt**.
 
-## Проверка
+---
 
-Запустите **`check.bat`** — покажет:
+## Удаление (один раз)
 
-- режим (NRPT / Full);
-- статус службы и кто слушает порт 53;
-- резолв `tr.rbxcdn.com` и задержку обычного домена;
-- скачивается ли тестовая картинка;
-- конфликт с WARP / VPN.
+1. **`uninstall.bat`** от администратора.  
+2. Дождаться: **`ROLLBACK COMPLETE (one-shot OK)`**.  
 
-## Удаление (полный откат)
+Раньше иногда приходилось жать uninstall **дважды** (служба с auto-restart не успевала умереть). С **v1.1.5** uninstall:
 
-Запустите **`uninstall.bat`** — служба удалится, NRPT-правила снимутся,
-DNS восстановится из бэкапа (если был Full) или останется как был (Nrpt).
-Всё вернётся к исходному состоянию.
+1. Снимает failsafe-задачи  
+2. Отключает restart службы (`sc failure`)  
+3. Стоп + kill + **ждёт** удаления из SCM  
+4. NRPT + DNS из бэкапа + сброс `127.0.0.1`  
+5. Удаляет `C:\ProgramData\dnsonlien`  
 
-## Если снова перестало грузиться
+**Второй раз запускать не нужно**, если в конце `one-shot OK`.
 
-1. Запустите `check.bat` и посмотрите, жив ли proxy и NRPT.
-2. Отключите Cloudflare WARP, если он включён.
-3. Запустите `install.bat` ещё раз — пересоберёт службу и обновит override-пул IP.
+---
 
-## Как это работает изнутри
+## Совместимость с zapret (РФ)
+
+**Можно и нужно вместе** — разные задачи:
+
+| | **zapret** | **dnsonlien** |
+|--|------------|---------------|
+| Задача | DPI / блокировки | Подмена DNS `*.rbxcdn.com` |
+| Как | `winws` / WinDivert | DoH + NRPT |
+| Порт 53 | Обычно нет | Loopback, только rbxcdn |
+
+1. Zapret — как обычно, **не выключай** «ради dnsonlien».  
+2. dnsonlien — **Nrpt** (default).  
+3. WARP — выключить.  
+4. Не используй `-Mode Full` вместе с zapret.  
+
+Если DPI режет DoH, сработает **override** CloudFront IP — картинки всё равно могут грузиться.
+
+---
+
+## Проверка (`check.bat`)
+
+Показывает:
+
+- Mode (Nrpt / Full / not configured)  
+- Служба, путь (ProgramData), delayed-auto  
+- Кто слушает порт 53  
+- **zapret / winws** (OK, не ошибка)  
+- WARP / VPN  
+- Resolve `tr.rbxcdn.com` и обычного домена + latency  
+- Тест скачивания PNG  
+
+Отчёт: `logs\check.txt` (рядом со скриптом / в package logs).
+
+**Критично:** если DNS = `127.0.0.1`, а порт 53 мёртв — красный баннер. Сразу `uninstall.bat` или `recover-dns.ps1 -Force`.
+
+---
+
+## Нет интернета / частые сбои
+
+| Симптом | Что делать |
+|---------|------------|
+| Нет инета после ребута (старые версии, Full) | `uninstall.bat` **один раз** или `recover-dns.ps1 -Force`, потом latest + Nrpt |
+| `ERROR: Не удается найти указанный файл` при install | Баг schtasks в PS 5.1 — обновление **v1.1.4+** |
+| ParserError / «нет `}`» в install-fix.ps1 | Unicode в скриптах — **v1.1.3+** (ASCII + UTF-8 BOM) |
+| Uninstall приходилось 2 раза | **v1.1.5+** one-shot |
+| Картинки снова пропали | `check.bat` → WARP off → `install.bat` ещё раз |
+| Конфликт порта 53 | Другая программа слушает 53 — отключить её |
+
+Аварийное восстановление DNS (админ PowerShell):
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\recover-dns.ps1 -Force
+```
+
+Или из ProgramData после install:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File C:\ProgramData\dnsonlien\scripts\recover-dns.ps1 -Force
+```
+
+---
+
+## Как это работает
 
 ```
 Обычные домены (игры, Discord, сайты)
-    ──DNS──▶  ваш DNS (8.8.8.8 / DHCP / …)     ← без задержки
+    --DNS-->  ваш DNS (8.8.8.8 / DHCP / ...)     без лишней задержки
 
 *.rbxcdn.com
-    ──NRPT──▶ 127.0.0.1:53 (dnsonlien-dns.exe)
-                    │  HTTPS POST (application/dns-message)
-                    ▼
-          cloudflare-dns.com  (запасной: dns.google)
-                    │
-                    ▼  или встроенный override CloudFront IP
-          честный ответ (IP картинок Roblox)
+    --NRPT--> 127.0.0.1:53  (служба dnsonlien-dns)
+                  |
+                  |  HTTPS DoH (cloudflare-dns.com / dns.google)
+                  |  или встроенный override CloudFront
+                  v
+              IP серверов картинок Roblox
 ```
 
-Прокси:
+Прокси внутри:
 
-- для `*.rbxcdn.com` — DoH + кэш + запасной override IP;
-- для всего остального (если кто-то всё же спросил у 127.0.0.1) — быстрый UDP на upstream,
-  **не** через DoH.
+- `*.rbxcdn.com` → DoH (быстрые таймауты) → при fail **override** + кэш  
+- любой другой запрос на 127.0.0.1 → **UDP forward** на upstream (не DoH)  
 
-## Совместимость
+---
 
-- Windows 10 / 11 (нужен .NET Framework 4.x — обычно уже стоит).
-- Права администратора для install / uninstall / check.
-- Может конфликтовать с программами, которые сами занимают порт 53 или перехватывают DNS
-  (WARP, некоторые «ускорители», другой локальный DNS).
+## Структура репозитория
+
+```
+dnsonlien/
+├── install.bat              # установка (админ)
+├── uninstall.bat            # удаление за один запуск (админ)
+├── check.bat                # диагностика (админ)
+├── README.md
+├── src/
+│   └── dnsonlien-dns.cs     # DNS-прокси (C#, .NET Framework 4)
+├── scripts/
+│   ├── install-fix.ps1      # Nrpt default, ProgramData, failsafe
+│   ├── uninstall-fix.ps1    # one-shot rollback
+│   ├── recover-dns.ps1      # failsafe DNS
+│   └── check.ps1
+├── bin/                     # локальная сборка exe (gitignore)
+├── logs/                    # локальные логи (gitignore)
+├── backup/                  # локальный dns-backup (gitignore)
+└── dist/                    # zip для релиза (gitignore)
+```
+
+### Runtime после install
+
+```
+C:\ProgramData\dnsonlien\
+├── dnsonlien-dns.exe
+├── scripts\                 # install/uninstall/check/recover
+├── src\
+├── backup\dns-backup.json
+└── logs\                    # dnsonlien.log, dnsonlien-dns.log, ...
+```
+
+---
+
+## Требования
+
+- Windows 10 / 11  
+- .NET Framework 4.x (обычно уже есть; нужен `csc` для компиляции из исходников)  
+- Права администратора для install / uninstall / check  
+- Для zip-пакета: можно использовать prebuilt `dnsonlien-dns.exe`, если исходников нет  
+
+---
+
+## Changelog (кратко)
+
+| Версия | Что |
+|--------|-----|
+| **1.1.5** | Uninstall за **один** раз (disable failure restart, wait SCM) |
+| **1.1.4** | Fix install «не удается найти файл» (schtasks + ErrorAction Stop) |
+| **1.1.3** | Fix ParserError на RU Windows (UTF-8 BOM, без em-dash) |
+| **1.1.2** | Документация и детект **zapret** |
+| **1.1.1** | ProgramData, delayed-auto, recover-dns, reboot-safe Nrpt |
+| **1.1.0** | Nrpt default, split-path DoH / UDP, release zip |
+
+Актуальный latest: https://github.com/mISka-cmd/RobloxPNGBack/releases/latest  
+
+---
+
+## FAQ
+
+**Жрёт ли пинг в других играх?**  
+Нет, в режиме Nrpt (по умолчанию). Игровой трафик не проксируется; DNS остальных имён идёт на ваши серверы.
+
+**Нужно ли выключать для другой игры?**  
+Нет (Nrpt). Старые советы «выключи для другой игры» относились к Full / DNS=127.0.0.1.
+
+**Нужно ли выключать zapret?**  
+Нет.
+
+**Сколько раз жать uninstall?**  
+Один раз (v1.1.5+).
+
+**Где логи?**  
+`C:\ProgramData\dnsonlien\logs\` и при установке из папки — `logs\` рядом с проектом.
