@@ -1,8 +1,8 @@
-#requires -RunAsAdministrator
+﻿#requires -RunAsAdministrator
 [CmdletBinding()]
 param(
     # Nrpt  = only *.rbxcdn.com via local proxy (default, does not touch system DNS)
-    # Full  = legacy: set adapter DNS to 127.0.0.1 (DANGEROUS if service dies — use only if NRPT fails)
+    # Full  = legacy: set adapter DNS to 127.0.0.1 (DANGEROUS if service dies - use only if NRPT fails)
     [ValidateSet('Nrpt', 'Full')]
     [string]$Mode = 'Nrpt'
 )
@@ -170,7 +170,7 @@ function Get-UpstreamDnsString {
 }
 
 function Backup-Dns {
-    # Always refresh backup if current DNS is real (not loopback) — safer for recover after reboot
+    # Always refresh backup if current DNS is real (not loopback) - safer for recover after reboot
     $rows = Get-DnsRows
     $real = @()
     foreach ($r in $rows) {
@@ -244,7 +244,7 @@ function Set-NrptMode {
     $servers = @('127.0.0.1')
     if (Test-Port '::1' 53) { $servers = @('127.0.0.1', '::1') }
     Add-DnsClientNrptRule -Namespace '.rbxcdn.com' -NameServers $servers -Comment $NrptTag -DisplayName 'dnsonlien rbxcdn' -ErrorAction Stop | Out-Null
-    Log "NRPT rule installed: .rbxcdn.com -> $($servers -join ', ')  (system DNS unchanged — reboot-safe)"
+    Log "NRPT rule installed: .rbxcdn.com -> $($servers -join ', ')  (system DNS unchanged - reboot-safe)"
 }
 
 function Set-LocalDns($rows) {
@@ -266,7 +266,7 @@ function Set-LocalDns($rows) {
 }
 
 function Install-FailsafeTask {
-    # At boot + every 5 min: if DNS is 127.0.0.1 and proxy down → restore DNS
+    # At boot + every 5 min: if DNS is 127.0.0.1 and proxy down -> restore DNS
     $tr = "powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$RecoverPs1`" -InstallRoot `"$InstallRoot`""
     schtasks.exe /Delete /TN $TaskName /F 2>$null | Out-Null
     # ONSTART delayed ~1 min after boot
@@ -286,7 +286,7 @@ function Install-Service([string]$upstream) {
         Start-Sleep -Milliseconds 800
     }
     Mark "before New-Service"
-    # Stable ProgramData path — survives reboot better than Desktop\Users
+    # Stable ProgramData path - survives reboot better than Desktop\Users
     $bin = '"' + $Exe + '" --run --logdir "' + $LogsDir + '" --upstream "' + $upstream + '"'
     New-Service -Name $SvcName -BinaryPathName $bin -DisplayName 'dnsonlien DNS over HTTPS proxy' -StartupType Automatic | Out-Null
     Mark "after New-Service"
@@ -316,12 +316,12 @@ function Wait-ProxyReady {
 }
 
 function Warn-Conflicts {
-    # zapret / winws — different job (DPI); OK with Nrpt mode
+    # zapret / winws - different job (DPI); OK with Nrpt mode
     $zapretSvc = Get-Service -Name 'zapret' -ErrorAction SilentlyContinue
     $winws = Get-Process -Name 'winws','goodbyedpi','WinDivert' -ErrorAction SilentlyContinue
     if ($zapretSvc -or $winws) {
         $st = if ($zapretSvc) { $zapretSvc.Status } else { 'n/a' }
-        Log "INFO: zapret/winws detected (service=$st). Usually compatible — keep zapret ON; use Nrpt mode (default)."
+        Log "INFO: zapret/winws detected (service=$st). Usually compatible - keep zapret ON; use Nrpt mode (default)."
         Log "INFO: zapret fixes DPI; dnsonlien fixes rbxcdn DNS spoofing. They solve different problems."
     }
 
@@ -361,7 +361,7 @@ function Test-Roblox {
         foreach ($a in Get-RealAdapters) {
             $v4 = Get-DnsClientServerAddress -InterfaceIndex $a.ifIndex -AddressFamily IPv4 -ErrorAction SilentlyContinue
             if (@($v4.ServerAddresses) -contains '127.0.0.1') {
-                Log "CRITICAL: adapter $($a.Name) still has DNS 127.0.0.1 — will break internet if service dies!"
+                Log "CRITICAL: adapter $($a.Name) still has DNS 127.0.0.1 - will break internet if service dies!"
                 $bad = $true
             }
         }
@@ -461,7 +461,7 @@ try {
         Write-Host '  FIX APPLIED SUCCESSFULLY. Restart Roblox and images'
         Write-Host '  should load now. The service works automatically.'
         if ($Mode -eq 'Nrpt') {
-            Write-Host '  Only *.rbxcdn.com uses the local proxy — other apps'
+            Write-Host '  Only *.rbxcdn.com uses the local proxy - other apps'
             Write-Host '  keep normal DNS. Reboot will NOT kill internet.'
         } else {
             Write-Host '  Full mode: failsafe will restore DNS if proxy dies.'

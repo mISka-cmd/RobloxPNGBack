@@ -1,4 +1,4 @@
-#requires -RunAsAdministrator
+﻿#requires -RunAsAdministrator
 # Failsafe: if system DNS points at 127.0.0.1 but the proxy is dead, restore real DNS
 # so the PC keeps internet after reboot / service crash.
 [CmdletBinding()]
@@ -77,14 +77,14 @@ Log "proxy listening=$proxyUp  adapter DNS has 127.0.0.1/::1=$loopbackDns"
 if (-not $Force) {
     if (-not $loopbackDns) {
         # Nrpt-only install: system DNS is fine; do nothing
-        Log 'OK: no loopback system DNS — nothing to recover (Nrpt-safe).'
+        Log 'OK: no loopback system DNS - nothing to recover (Nrpt-safe).'
         exit 0
     }
     if ($proxyUp) {
-        Log 'OK: proxy is up on :53 — leaving DNS alone.'
+        Log 'OK: proxy is up on :53 - leaving DNS alone.'
         exit 0
     }
-    Log 'DANGER: system DNS points to 127.0.0.1 but proxy is DOWN — restoring DNS...'
+    Log 'DANGER: system DNS points to 127.0.0.1 but proxy is DOWN - restoring DNS...'
 }
 
 # Remove NRPT only when forcing or when proxy is dead (avoid half-working CDN)
@@ -122,7 +122,7 @@ if (Test-Path $BackupFile) {
         }
     } catch { Log "backup parse: $($_.Exception.Message)" }
 } else {
-    Log "no backup at $BackupFile — will DHCP-reset loopback adapters"
+    Log "no backup at $BackupFile - will DHCP-reset loopback adapters"
 }
 
 # Hard clear any leftover 127.0.0.1 / ::1

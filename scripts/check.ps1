@@ -1,4 +1,4 @@
-#requires -RunAsAdministrator
+﻿#requires -RunAsAdministrator
 [CmdletBinding()]
 param()
 
@@ -23,7 +23,7 @@ if ($nrpt.Count -gt 0) {
     foreach ($r in $nrpt) {
         Rep ("    NRPT: {0} -> {1}" -f $r.Namespace, (($r.NameServers) -join ', '))
     }
-    Rep '    Mode: Nrpt (only *.rbxcdn.com via proxy — normal DNS for everything else)'
+    Rep '    Mode: Nrpt (only *.rbxcdn.com via proxy - normal DNS for everything else)'
 } elseif ($sysLocal) {
     Rep '    Mode: Full/legacy (system DNS = 127.0.0.1 for ALL names)'
 } else {
@@ -37,7 +37,7 @@ if ($route) {
     Rep ("    Default gateway via: {0} (ifIndex {1})" -f $a.Name, $route.InterfaceIndex)
 } else { Rep '    NO default route found' }
 
-# CRITICAL: DNS=127.0.0.1 but nothing on :53 → no internet after reboot / service crash
+# CRITICAL: DNS=127.0.0.1 but nothing on :53 -> no internet after reboot / service crash
 $portUp = $false
 try {
     $c = New-Object System.Net.Sockets.TcpClient
@@ -53,7 +53,7 @@ if ($sysLocal -and -not $portUp) {
     Write-Host '   powershell -File scripts\recover-dns.ps1 -Force' -ForegroundColor Yellow
     Write-Host '!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!' -ForegroundColor Red
     Write-Host ''
-    Rep '  CRITICAL FAILSAFE: DNS=127.0.0.1 + port 53 down — run recover-dns.ps1 -Force'
+    Rep '  CRITICAL FAILSAFE: DNS=127.0.0.1 + port 53 down - run recover-dns.ps1 -Force'
 }
 
 Rep '  --- Service ---'
@@ -97,8 +97,8 @@ if ($winws.Count -gt 0) {
     foreach ($p in $winws) { Rep ("    process: {0} PID {1}" -f $p.ProcessName, $p.Id) }
 }
 if ($zapretSvc -or $winws.Count -gt 0) {
-    Rep '    OK: zapret/winws detected — usually COMPATIBLE with dnsonlien Nrpt mode'
-    Rep '    (zapret = DPI bypass; dnsonlien = rbxcdn DNS only — keep both)'
+    Rep '    OK: zapret/winws detected - usually COMPATIBLE with dnsonlien Nrpt mode'
+    Rep '    (zapret = DPI bypass; dnsonlien = rbxcdn DNS only - keep both)'
 } else {
     Rep '    none detected (optional for RU users)'
 }
@@ -131,7 +131,7 @@ $sw3.Stop()
 if ($g) { Rep ("    OK: dns.google -> {0}  ({1} ms)" -f $g.IPAddress, $sw3.ElapsedMilliseconds) }
 else { Rep ("    FAIL: dns.google  ({0} ms)" -f $sw3.ElapsedMilliseconds) }
 if ($sysLocal -and $sw3.ElapsedMilliseconds -gt 500) {
-    Rep '    WARN: high latency on normal DNS — Full mode forces all names through proxy'
+    Rep '    WARN: high latency on normal DNS - Full mode forces all names through proxy'
 }
 
 Rep '--- Direct DNS to 8.8.8.8 (UDP) to detect ISP spoofing ---'

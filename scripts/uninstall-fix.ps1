@@ -1,4 +1,4 @@
-#requires -RunAsAdministrator
+﻿#requires -RunAsAdministrator
 [CmdletBinding()]
 param()
 
@@ -153,7 +153,7 @@ foreach ($a in $up) {
 }
 Log "Reset leftover proxy DNS on $reset adapter(s)."
 
-# Optional: remove ProgramData runtime (keep logs/backup optional — remove all for clean slate)
+# Optional: remove ProgramData runtime (keep logs/backup optional - remove all for clean slate)
 if (Test-Path $InstallRoot) {
     try {
         # Stop anything locking files
