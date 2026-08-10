@@ -1,5 +1,16 @@
 # dnsonlien — фикс картинок в Roblox
 
+[![Release](https://img.shields.io/github/v/release/mISka-cmd/RobloxPNGBack?label=release)](https://github.com/mISka-cmd/RobloxPNGBack/releases/latest)
+[![Downloads](https://img.shields.io/github/downloads/mISka-cmd/RobloxPNGBack/total?label=downloads)](https://github.com/mISka-cmd/RobloxPNGBack/releases/latest)
+[![License](https://img.shields.io/badge/license-use%20freely-blue)](https://github.com/mISka-cmd/RobloxPNGBack)
+
+### ⬇️ Скачать (Windows)
+
+**[dnsonlien-windows.zip](https://github.com/mISka-cmd/RobloxPNGBack/releases/latest/download/dnsonlien-windows.zip)**  
+→ распаковать → **`install.bat`** от имени администратора → перезапустить Roblox.
+
+Все релизы: https://github.com/mISka-cmd/RobloxPNGBack/releases  
+
 > **English:** This tool fixes broken Roblox images (avatars, thumbnails, marketplace) in Russia.
 > The ISP spoils plain DNS answers for `*.rbxcdn.com`, so a tiny local service on `127.0.0.1:53`
 > resolves **only those CDN names** over **DNS-over-HTTPS** (Cloudflare, fallback Google).
