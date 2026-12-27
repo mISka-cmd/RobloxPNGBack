@@ -268,3 +268,8 @@ C:\ProgramData\dnsonlien\
 
 **Где логи?**  
 `C:\ProgramData\dnsonlien\logs\` и при установке из папки — `logs\` рядом с проектом.
+
+
+Проэкт заморожен был найден иной способ через hosts
+52.85.47.5 tr.rbxcdn.com
+
